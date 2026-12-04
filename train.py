@@ -27,7 +27,7 @@ from visual.utils import (generate_and_save, generate_and_save_smart,
                           generate_for_NN, generate_visualization,
                           get_sample_for_visualization, generate_in_memory)
 from helpers.improved_precision_recall import compute_prec_recall
-from helpers.inmemory_metrics import InMemoryMetrics
+from helpers.inmemory_metrics import InMemoryMetrics, RefStatsFID
 from torch import autocast
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -347,6 +347,7 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             'unique_indices': sampler.unique_indices,
             'class_emb_norm': class_emb_norm,
             'host_rss_gb': _host_rss_gb(),  # host RAM of this process: watch for steady growth (OOM kills)
+            'gpu_peak_gb': torch.cuda.max_memory_allocated() / 1e9,  # peak GPU allocation so far on this rank
         }
         if H.lpips_coef > 0.0:
             metrics['mean_lpips'] = epoch_perc_sum.item() / total_batches
@@ -358,12 +359,16 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             metrics['rs_reject_pct'] = sampler.rs_reject_pct
 
         if (epoch > 0 and epoch % H.fid_freq == 0):
-            n_fid = min(5000, train_len * H.fid_factor)
+            n_fid = min(H.fid_n_samples, train_len * H.fid_factor)
             in_memory = H.fid_in_memory and H.autoencoder_decode_for_metrics
             if in_memory:
                 # No PNGs: same samples and preprocessing as the folder path, scored from RAM.
                 if mem_metrics is None:
-                    mem_metrics = InMemoryMetrics(f'{H.data_root}/img', device)
+                    if H.fid_reference == 'npz':
+                        mem_metrics = RefStatsFID(H.fid_ref_npz, device,
+                                                  getattr(H, 'fid_inception_weights', '') or None)
+                    else:
+                        mem_metrics = InMemoryMetrics(f'{H.data_root}/img', device)
                 mem_scores = mem_metrics.score(generate_in_memory(H, imle, sampler, n_fid))
             else:
                 generate_and_save(H, imle, sampler, n_fid)

@@ -102,3 +102,33 @@ class InMemoryMetrics:
             precision = compute_metric(real, fake.features, 'computing precision...')
             recall = compute_metric(fake, real.features, 'computing recall...')
         return fid, float(precision), float(recall)
+
+
+class RefStatsFID:
+    """In-memory FID against precomputed reference Inception statistics (no real images needed).
+
+    The reference mu / sigma (e.g. evaluation/VIRTUAL_imagenet256_labeled.npz, the ADM ImageNet-256
+    batch) are read once. Generated samples go through the pytorch-fid port of the TF Inception
+    graph that produced those stats (helpers/fid_score.py), so the two sides are comparable.
+    Precision / recall need real-image features and are returned as NaN.
+    """
+    def __init__(self, ref_npz, device, inception_weights=None, batch_size=50):
+        from helpers.fid_score import get_inception_model, load_reference_stats
+        self.device = device
+        self.batch_size = batch_size
+        self.model = get_inception_model(device, inception_weights)
+        self.mu_ref, self.sigma_ref = load_reference_stats(ref_npz)
+
+    def score(self, local_imgs):
+        """local_imgs: this rank's (n, H, W, 3) uint8 samples. Features are extracted on every rank
+        and gathered to rank 0. Returns (fid, nan, nan) on rank 0, Nones elsewhere."""
+        from helpers.fid_score import compute_stats, frechet_distance, inception_features
+        feats = inception_features(local_imgs, self.model, self.device, self.batch_size).numpy()
+        if get_world_size() > 1:
+            gathered = [None] * get_world_size() if is_main_process() else None
+            dist.gather_object(feats, gathered, dst=0)
+            if not is_main_process():
+                return None, None, None
+            feats = np.concatenate(gathered)
+        mu, sigma = compute_stats(feats)
+        return float(frechet_distance(mu, sigma, self.mu_ref, self.sigma_ref)), float('nan'), float('nan')

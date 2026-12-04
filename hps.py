@@ -64,6 +64,7 @@ HPARAMS_REGISTRY['imagenet_folder'] = imagenet_folder
 # --data_root is the latent .pt from make_latent_subset_cache.py; labels come from <stem>.labels.pt.
 imagenet_latents = Hyperparams(imagenet_folder)
 imagenet_latents.dataset = 'imagenet_latents'
+imagenet_latents.fid_reference = 'npz'  # no real images: FID against --fid_ref_npz stats
 HPARAMS_REGISTRY['imagenet_latents'] = imagenet_latents
 
 stl10 = Hyperparams()
@@ -428,6 +429,13 @@ def add_imle_arguments(parser):
                         help="in-training FID / precision / recall on in-memory samples "
                              "(helpers/inmemory_metrics.py, same numbers as the folder pipeline); "
                              "False writes the samples as PNGs to {save_dir}/fid/ as before")
+    parser.add_argument('--fid_reference', type=str, default='data', choices=['data', 'npz'],
+                        help="in-memory FID reference: 'data' = the real images in {data_root}/img "
+                             "(FID + precision/recall, cleanfid); 'npz' = precomputed Inception stats "
+                             "(mu/sigma) in --fid_ref_npz, pytorch-fid Inception, FID only (for runs "
+                             "with no real images, e.g. --hps imagenet_latents)")
+    parser.add_argument('--fid_n_samples', type=int, default=5000,
+                        help="samples per in-training FID pass (capped at train_len * --fid_factor)")
     parser.add_argument('--cache_dir', type=str, default='./cache', help='Directory for on-disk caches (image tensors and latent projections).')
     parser.add_argument('--use_cache', default=True, type=lambda x: bool(strtobool(x)), help='Enable disk caching of image tensors and latent projections.')
     parser.add_argument('--cache_dataset_id', type=str, default='', help='Stable dataset identifier for cache keys. When set, replaces the absolute data_root path in the cache hash so caches are portable across machines with different dataset paths.')
