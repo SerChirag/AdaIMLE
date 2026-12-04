@@ -119,7 +119,9 @@ class Sampler:
             raise ValueError('--mae_search is only implemented for the unconditional force resample.')
         self.mae_net = None
         if self.mae_coef > 0.0 or self.mae_search:
-            self.mae_net = load_mae_feature_loss(self.device, H.mae_path)
+            self.mae_net = load_mae_feature_loss(self.device, H.mae_path,
+                                                 getattr(H, 'mae_loss_type', 'l2'),
+                                                 getattr(H, 'mae_loss_scale', 1.0))
             if getattr(H, 'mae_bf16', False):
                 self.mae_net.to(torch.bfloat16)   # only ever called under autocast
             if is_main_process():

@@ -206,8 +206,21 @@ class Decoder(nn.Module):
 
 def build_dit(H):
     """Classic s27 IMLE DiT (dit_models.py) on the latent grid; H.latent_dim is set to its z size in set_up_data."""
+    overrides = {}
+    hidden = getattr(H, 'dit_hidden_size', 0)
+    heads = getattr(H, 'dit_num_heads', 0)
+    if hidden:
+        overrides['hidden_size'] = hidden
+        heads = heads or hidden // 64
+    if heads:
+        overrides['num_heads'] = heads
+    if getattr(H, 'dit_depth', 0):
+        overrides['depth'] = H.dit_depth
     model = IMLEDiT_models[H.dit_model](input_size=H.latent_spatial_size, in_channels=H.image_channels,
-                                        num_classes=H.num_classes or 0, class_emb_init_std=H.class_emb_init_std)
+                                        num_classes=H.num_classes or 0, class_emb_init_std=H.class_emb_init_std,
+                                        **overrides)
+    if overrides:
+        print(f'[dit] {H.dit_model} with overrides {overrides}')
     assert model.latent_dim == H.latent_dim, f'IMLEDiT latent_dim {model.latent_dim} != H.latent_dim {H.latent_dim}'
     return model
 

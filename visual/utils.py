@@ -99,21 +99,40 @@ def generate_visualization(H, sampler, orig, initial, last_latents, latent_for_v
 
 
 def generate_and_save(H, imle, sampler, n_samp, subdir='fid'):
-    # Get the current process rank and world size.
-    
+    """One PNG per sample in {save_dir}/{subdir}/{global_index}.png."""
+    save_dir = os.path.join(H.save_dir, subdir)
+    if is_main_process():
+        delete_content_of_dir(save_dir)
+    torch.distributed.barrier()
+
+    write_workers = _get_image_write_workers(H)
+    for global_indices, samp in _iter_generated(H, imle, sampler, n_samp):
+        _parallel_write_pngs([(os.path.join(save_dir, f'{g}.png'), samp[j])
+                              for j, g in enumerate(global_indices)], write_workers)
+
+
+def generate_in_memory(H, imle, sampler, n_samp):
+    """Same samples as generate_and_save (same latents, labels and order), returned as this
+    rank's (n_local, H, W, 3) uint8 array instead of written to disk."""
+    out = None
+    pos = 0
+    for global_indices, samp in _iter_generated(H, imle, sampler, n_samp):
+        if out is None:
+            n_local = len(range(get_rank(), n_samp, get_world_size()))
+            out = np.empty((n_local,) + samp.shape[1:], dtype=np.uint8)
+        out[pos:pos + len(samp)] = samp
+        pos += len(samp)
+    return out
+
+
+def _iter_generated(H, imle, sampler, n_samp):
+    """Yield (global_indices, uint8 samples) batches for this rank's share of n_samp samples:
+    global index i lives on rank i % world_size; conditional models get label i % num_classes."""
     rank = get_rank()
     world_size = get_world_size()
 
-    save_dir = os.path.join(H.save_dir, subdir)
-
-    if is_main_process():
-        delete_content_of_dir(save_dir)
-    
-    torch.distributed.barrier()
-
     indices = list(range(rank, n_samp, world_size))
     n_local = len(indices)
-    write_workers = _get_image_write_workers(H)
 
     imle.eval()
 
@@ -137,12 +156,8 @@ def generate_and_save(H, imle, sampler, n_samp, subdir='fid'):
                 condition = None
             # Generate samples using the provided sampler
             samp = sampler.sample(latent_batch, imle, None, condition=condition)
-            path_and_imgs = []
-            for j in range(current_batch_size):
-                global_index = indices[i + j]
-                path_and_imgs.append((os.path.join(save_dir, f'{global_index}.png'), samp[j]))
-            _parallel_write_pngs(path_and_imgs, write_workers)
-    
+            yield indices[i:i + current_batch_size], samp
+
     imle.train()
 
 def _patch_max_sharpness_batch(imgs_uint8_rgb, patch_size):

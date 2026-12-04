@@ -144,6 +144,11 @@ def add_imle_arguments(parser):
     parser.add_argument('--dec_blocks', type=str, default=None)  # specify decoder blocks, e.g. '256x4,128m64,128x4,64m32,64x4,32m16,32x5,16m8,16x8,8m4,8x5,4m1,4x4,1x2'
     parser.add_argument('--arch', type=str, default='convnext', choices=['convnext', 'dit'])  # dit: the classic s27 IMLE DiT (dit_models.py); needs --latent_spatial_size
     parser.add_argument('--dit_model', type=str, default='IMLEDiT-S/2')  # key into dit_models.IMLEDiT_models; s27 is IMLEDiT-S/2
+    # Per-run overrides of the --dit_model preset (0 = keep the preset's value), e.g. to match a
+    # parameter budget by width (--dit_hidden_size) or by depth (--dit_depth).
+    parser.add_argument('--dit_hidden_size', type=int, default=0)  # transformer width; must be divisible by the head count
+    parser.add_argument('--dit_depth', type=int, default=0)        # number of main transformer blocks (mixer depth unchanged)
+    parser.add_argument('--dit_num_heads', type=int, default=0)    # attention heads; 0 with --dit_hidden_size set -> hidden_size // 64
     parser.add_argument('--width', type=int, default=512)  # width of encoder and decoder convs
     parser.add_argument('--custom_width_str', type=str, default='')  # custom width for each block
     parser.add_argument('--bottleneck_multiple', type=float, default=0.25)  # coefficient width of bottleneck layers, e.g. 0.25 means 1/4 of width
@@ -251,6 +256,11 @@ def add_imle_arguments(parser):
                              "Lower-res taps are scored like the multi-res L2 (against the bicubic-downsampled "
                              "target), with both upsampled back to the full latent size the MAE was trained on. "
                              "Each tap is added at full --mae_coef weight.")
+    parser.add_argument('--mae_loss_type', type=str, default='l2', choices=['l2', 'mclure', 'cauchy'],
+                        help="robust kernel on the MAE feature loss, applied per token to the normalized "
+                             "squared residual (helpers/mae_feature.py); l2 = the original loss")
+    parser.add_argument('--mae_loss_scale', type=float, default=1.0,
+                        help="scale c of --mae_loss_type (residuals are ~1 for an unrelated pair)")
     parser.add_argument('--mae_bf16', default=False, type=lambda x: bool(strtobool(x)))  # keep the frozen MAE in bf16 (convs already run in bf16 under autocast); halves its memory, needed for mae_latent_640 on a 24 GB card
     parser.add_argument('--mae_search', default=False, type=lambda x: bool(strtobool(x)),
                         help="Match data points to pool samples by the latent-MAE feature distance (the "
@@ -408,6 +418,10 @@ def add_imle_arguments(parser):
     parser.add_argument('--ppl_save_name', type=str, default='ppl')
     parser.add_argument("--fid_factor", type=int, default=5, help="number of the samples for calculating FID")
     parser.add_argument("--fid_freq", type=int, default=500, help="frequency of calculating fid")
+    parser.add_argument('--fid_in_memory', default=True, type=lambda x: bool(strtobool(x)),
+                        help="in-training FID / precision / recall on in-memory samples "
+                             "(helpers/inmemory_metrics.py, same numbers as the folder pipeline); "
+                             "False writes the samples as PNGs to {save_dir}/fid/ as before")
     parser.add_argument('--cache_dir', type=str, default='./cache', help='Directory for on-disk caches (image tensors and latent projections).')
     parser.add_argument('--use_cache', default=True, type=lambda x: bool(strtobool(x)), help='Enable disk caching of image tensors and latent projections.')
     parser.add_argument('--cache_dataset_id', type=str, default='', help='Stable dataset identifier for cache keys. When set, replaces the absolute data_root path in the cache hash so caches are portable across machines with different dataset paths.')

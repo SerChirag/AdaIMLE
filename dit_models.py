@@ -318,18 +318,19 @@ class IMLEDiT(nn.Module):
 #################################################################################
 
 def IMLEDiT_S_2(**kwargs):      # s27
-    return IMLEDiT(depth=12, hidden_size=384, patch_size=2, num_heads=6, **kwargs)
+    return IMLEDiT(**{**dict(depth=12, hidden_size=384, patch_size=2, num_heads=6), **kwargs})
 
 def IMLEDiT_B_2(**kwargs):
-    return IMLEDiT(depth=12, hidden_size=768, patch_size=2, num_heads=12, **kwargs)
+    return IMLEDiT(**{**dict(depth=12, hidden_size=768, patch_size=2, num_heads=12), **kwargs})
 
 def IMLEDiT_L_2(**kwargs):
-    return IMLEDiT(depth=24, hidden_size=1024, patch_size=2, num_heads=16, **kwargs)
+    return IMLEDiT(**{**dict(depth=24, hidden_size=1024, patch_size=2, num_heads=16), **kwargs})
 
 def IMLEDiT_XL_2(**kwargs):
-    return IMLEDiT(depth=28, hidden_size=1152, patch_size=2, num_heads=16, **kwargs)
+    return IMLEDiT(**{**dict(depth=28, hidden_size=1152, patch_size=2, num_heads=16), **kwargs})
 
 
+# Presets; kwargs (e.g. depth / hidden_size / num_heads from --dit_* flags) override their values.
 IMLEDiT_models = {
     'IMLEDiT-S/2': IMLEDiT_S_2, 'IMLEDiT-B/2': IMLEDiT_B_2, 'IMLEDiT-L/2': IMLEDiT_L_2, 'IMLEDiT-XL/2': IMLEDiT_XL_2,
 }

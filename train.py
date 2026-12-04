@@ -24,8 +24,9 @@ from visual.utils import (generate_and_save, generate_and_save_smart,
                           generate_and_save_smart_roundtrip,
                           generate_and_save_per_class_roundtrip,
                           generate_for_NN, generate_visualization,
-                          get_sample_for_visualization)
+                          get_sample_for_visualization, generate_in_memory)
 from helpers.improved_precision_recall import compute_prec_recall
+from helpers.inmemory_metrics import InMemoryMetrics
 from torch import autocast
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -39,6 +40,17 @@ def isValid(num):
 
 def cleanup():
     dist.destroy_process_group()
+
+def _host_rss_gb():
+    """Resident host memory of this process in GB (VmRSS from /proc), or NaN if unavailable."""
+    try:
+        with open('/proc/self/status') as f:
+            for line in f:
+                if line.startswith('VmRSS:'):
+                    return int(line.split()[1]) / 1e6  # kB -> GB
+    except OSError:
+        pass
+    return float('nan')
 
 def print_seed(device):
     cpu_seed = torch.initial_seed()
@@ -205,6 +217,7 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             yield rank_order[start:start + H.n_batch]
 
     force_initial_resample = True  # Track the last epoch when resampling was done.
+    mem_metrics = None  # InMemoryMetrics, built at the first FID pass (real-image features cached)
 
     def optimizer_step():
         """Unscales, clips, steps the optimizer and scheduler, then updates the EMA weights."""
@@ -329,6 +342,7 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             'curr_lr': optimizer.param_groups[0]['lr'],
             'unique_indices': sampler.unique_indices,
             'class_emb_norm': class_emb_norm,
+            'host_rss_gb': _host_rss_gb(),  # host RAM of this process: watch for steady growth (OOM kills)
         }
         if H.lpips_coef > 0.0:
             metrics['mean_lpips'] = epoch_perc_sum.item() / total_batches
@@ -340,14 +354,25 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             metrics['rs_reject_pct'] = sampler.rs_reject_pct
 
         if (epoch > 0 and epoch % H.fid_freq == 0):
-            generate_and_save(H, imle, sampler, min(5000, train_len * H.fid_factor))
-            safe_barrier()            
+            n_fid = min(5000, train_len * H.fid_factor)
+            in_memory = H.fid_in_memory and H.autoencoder_decode_for_metrics
+            if in_memory:
+                # No PNGs: same samples and preprocessing as the folder path, scored from RAM.
+                if mem_metrics is None:
+                    mem_metrics = InMemoryMetrics(f'{H.data_root}/img', device)
+                mem_scores = mem_metrics.score(generate_in_memory(H, imle, sampler, n_fid))
+            else:
+                generate_and_save(H, imle, sampler, n_fid)
+            safe_barrier()
             if(is_main_process()):
                 if not H.autoencoder_decode_for_metrics:
                     metrics.update({'fid': float('nan'), 'best_fid': best_fid, 'precision': float('nan'), 'recall': float('nan')})
                 else:
-                    cur_fid = fid.compute_fid(f'{H.data_root}/img', f'{H.save_dir}/fid/', verbose=False, use_dataparallel=False, num_workers=0, device=device)
-                    precision, recall = compute_prec_recall(f'{H.data_root}/img', f'{H.save_dir}/fid/')
+                    if in_memory:
+                        cur_fid, precision, recall = mem_scores
+                    else:
+                        cur_fid = fid.compute_fid(f'{H.data_root}/img', f'{H.save_dir}/fid/', verbose=False, use_dataparallel=False, num_workers=0, device=device)
+                        precision, recall = compute_prec_recall(f'{H.data_root}/img', f'{H.save_dir}/fid/')
                     if cur_fid < best_fid:
                         best_fid = cur_fid
 

@@ -28,8 +28,15 @@ class MAEFeatureLoss(nn.Module):
     fixed per-key scales from all target-target pairs, so distances don't drift with the generator.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, loss_type='l2', loss_scale=1.0):
         super().__init__()
+        # Robust kernel on each token's normalized squared residual d = mean_D(((g - t) / s)^2)
+        # (~1 for an unrelated pair, 0 at a match): l2 = d; mclure = c^2 d / (c^2 + d);
+        # cauchy = c^2 log(1 + d / c^2). The c^2 factor makes every kernel equal l2 near a match,
+        # so only the large-residual tail changes, not the effective loss weight.
+        assert loss_type in ('l2', 'mclure', 'cauchy'), loss_type
+        self.loss_type = loss_type
+        self.c2 = float(loss_scale) ** 2
         self.mae = load_mae_torch(path, encoder_only=True)
         self.mae.requires_grad_(False)
         self.act_kwargs = dict(patch_mean_size=[2, 4], patch_std_size=[2, 4],
@@ -76,10 +83,15 @@ class MAEFeatureLoss(nn.Module):
                 # (T, B, D) x (T, B, D) -> (T, B, B): all pairs at the same token position.
                 dist = torch.cdist(g.transpose(0, 1), t.transpose(0, 1)).mean()
                 s = (dist / g.shape[-1] ** 0.5).clamp_min(1e-3)
-            losses.append((((g - t) / s) ** 2).mean())
+            d = (((g - t) / s) ** 2).mean(-1)                      # (B, T): per-token residual
+            if self.loss_type == 'mclure':
+                d = self.c2 * d / (self.c2 + d)
+            elif self.loss_type == 'cauchy':
+                d = self.c2 * torch.log1p(d / self.c2)
+            losses.append(d.mean())                                  # l2: identical to the old mean
         return torch.stack(losses).mean()
 
 
-def load_mae_feature_loss(device, path):
+def load_mae_feature_loss(device, path, loss_type='l2', loss_scale=1.0):
     """Build the latent-MAE feature loss on ``device`` in eval mode."""
-    return MAEFeatureLoss(path).to(device).eval()
+    return MAEFeatureLoss(path, loss_type, loss_scale).to(device).eval()
