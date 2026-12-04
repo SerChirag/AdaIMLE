@@ -18,6 +18,7 @@ from data import set_up_data
 from helpers.train_helpers import (configure_runtime_performance, load_imle, load_opt, load_sampler_state, save_model, set_up_comet, set_up_hyperparams, update_ema, set_seed)
 from helpers.utils import init_distributed_mode, is_main_process, get_world_size, get_rank, safe_barrier
 from sampler import Sampler
+from helpers.autoencoder import decode_latents_to_images
 from visual.interpolate import random_interp
 from visual.utils import (generate_and_save, generate_and_save_smart,
                           compute_fid_smart, compute_fid_smart_roundtrip,
@@ -166,6 +167,9 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
     else:
         viz_indices_tensor = torch.arange(H.num_images_visualize, dtype=torch.long)
         viz_batch_original, _ = get_sample_for_visualization(data_train, preprocess_fn, H.num_images_visualize, H.dataset)
+    if H.dataset == 'imagenet_latents':  # no pixels: decode the stored latents for the "original" row
+        px = decode_latents_to_images(autoencoder, viz_batch_original.to(device).float())
+        viz_batch_original = ((px.permute(0, 2, 3, 1) + 1) * 127.5).clamp(0, 255).to(torch.uint8).cpu()
 
     # Pixels are needed only by init_projection (which encodes them to VAE latents) and by
     # the fixed visualization subset built above. Training targets come from

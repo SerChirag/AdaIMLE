@@ -60,6 +60,12 @@ imagenet_folder.pool_size_per_class = 0  # derive from force_factor: ceil(force_
 imagenet_folder.imle_db_topk = 20
 HPARAMS_REGISTRY['imagenet_folder'] = imagenet_folder
 
+# Same as imagenet_folder, but trains from precomputed VAE latents only (no images).
+# --data_root is the latent .pt from make_latent_subset_cache.py; labels come from <stem>.labels.pt.
+imagenet_latents = Hyperparams(imagenet_folder)
+imagenet_latents.dataset = 'imagenet_latents'
+HPARAMS_REGISTRY['imagenet_latents'] = imagenet_latents
+
 stl10 = Hyperparams()
 stl10.width = 384
 stl10.lr = 0.0002

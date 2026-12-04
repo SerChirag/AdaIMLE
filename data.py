@@ -38,6 +38,9 @@ def set_up_data(H):
     elif H.dataset == 'imagenet_folder':
         trX, trY = None, None  # loaded below via cache path
         H.image_channels = 3
+    elif H.dataset == 'imagenet_latents':
+        trX, trY = None, None  # loaded below from the latent file at --data_root
+        H.image_channels = 3
     elif H.dataset in ['fewshot', 'fewshot512', 'fewshot64']:
         trX, vaX, teX = few_shot_image_folder(H.data_root, H.image_size)
         H.image_channels = 3
@@ -175,6 +178,22 @@ def set_up_data(H):
         train_len   = len(train_data)
         untranspose = False
 
+    elif H.dataset == 'imagenet_latents':
+        # Precomputed, VAE-scaled latents (N, C*S*S), class-sorted. No pixels anywhere:
+        # preprocess_func returns them as the target directly.
+        lat = torch.load(H.data_root, map_location='cpu', weights_only=True)
+        labels_t = torch.load(H.data_root[:-len('.pt')] + '.labels.pt', map_location='cpu', weights_only=True)
+        S = H.latent_spatial_size
+        lat = lat.view(lat.shape[0], H.image_channels, S, S)
+        assert len(lat) == len(labels_t) and bool((labels_t[1:] >= labels_t[:-1]).all())
+        print(f'[data] Loaded {len(lat)} latents {tuple(lat.shape[1:])} from {H.data_root}')
+        H.labels = labels_t
+        H.use_cache = False  # the file already is the cache; don't write a copy
+        train_data = TensorDataset(lat, labels_t)
+        valid_data = None
+        train_len = len(train_data)
+        untranspose = False
+
     elif H.dataset not in ['fewshot', 'fewshot512', 'fewshot64']:
         train_data = TensorDataset(torch.as_tensor(trX))
         H.labels = None
@@ -223,6 +242,10 @@ def set_up_data(H):
         nonlocal untranspose
         'takes in a data example and returns the preprocessed input'
         'as well as the input processed for the loss'
+        if H.dataset == 'imagenet_latents':  # x[0] is already the latent (N, C, S, S)
+            target = x[0].to(device=device, non_blocking=True).float().permute(0, 2, 3, 1).contiguous()
+            labels_batch = x[1].to(device=device, non_blocking=True) if num_classes > 0 else None
+            return target, labels_batch, target
         if untranspose:
             x[0] = x[0].permute(0, 2, 3, 1)
         inp = x[0].to(device=device, non_blocking=True).float()
