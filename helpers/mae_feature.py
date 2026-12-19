@@ -72,7 +72,7 @@ class MAEFeatureLoss(nn.Module):
                 out[i:i + bs] += d2 / (t.shape[1] * self.scales[k] ** 2)
         return out / len(self.tar_feats)
 
-    def forward(self, gen, tar):
+    def forward(self, gen, tar, per_sample=False):
         with torch.no_grad():
             f_tar = self.mae.get_activations(tar, **self.act_kwargs)
         f_gen = self.mae.get_activations(gen, **self.act_kwargs)
@@ -88,8 +88,8 @@ class MAEFeatureLoss(nn.Module):
                 d = self.c2 * d / (self.c2 + d)
             elif self.loss_type == 'cauchy':
                 d = self.c2 * torch.log1p(d / self.c2)
-            losses.append(d.mean())                                  # l2: identical to the old mean
-        return torch.stack(losses).mean()
+            losses.append(d.mean(dim=1) if per_sample else d.mean())  # l2: identical to the old mean
+        return torch.stack(losses).mean(dim=0)                       # scalar, or (B,) whose mean is that scalar
 
 
 def load_mae_feature_loss(device, path, loss_type='l2', loss_scale=1.0):

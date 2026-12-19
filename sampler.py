@@ -23,6 +23,31 @@ from helpers.lpips_vgg import load_lpips_vgg
 from helpers.dino_spatial import load_dino_spatial
 from helpers.mae_feature import load_mae_feature_loss
 
+def select_reverse_pairs(own_dist, own_real, matched, n, worst, max_per_image, generator=None):
+    """Reverse-IMLE picks for one class. ``own_dist`` / ``own_real``: each pool sample's distance to, and index of,
+    its nearest real image; ``matched``: pool indices already used by the forward matching.
+    Draws ``n`` of the ``worst`` farthest unmatched samples at random (worst=0: any unmatched sample), preferring
+    picks whose real image has attracted fewer than ``max_per_image`` picks so far, so no image pulls in a crowd.
+    Returns (pool indices, real indices), each of length n."""
+    free = torch.ones_like(own_real, dtype=torch.bool)
+    free[matched] = False
+    cand = free.nonzero().squeeze(1)
+    if cand.numel() < n:
+        raise ValueError(f'--reverse_imle_n {n} exceeds the {cand.numel()} unmatched samples of a class pool.')
+    cand = cand[own_dist[cand].argsort(descending=True)]
+    if worst > 0:
+        cand = cand[:max(worst, n)]
+    cand = cand[torch.randperm(cand.numel(), generator=generator, device=cand.device)]
+    if max_per_image > 0:
+        seen, level = {}, []
+        for t in own_real[cand].tolist():
+            level.append(seen.get(t, 0) // max_per_image)   # 0 while within the cap, 1 for the next round, ...
+            seen[t] = seen.get(t, 0) + 1
+        cand = cand[torch.tensor(level, device=cand.device).argsort(stable=True)]
+    cand = cand[:n]
+    return cand, own_real[cand]
+
+
 class Sampler:
     def __init__(self, H, sz, preprocess_fn, autoencoder=None):
         
@@ -56,6 +81,12 @@ class Sampler:
         self.entire_ds = torch.arange(sz)
         self.selected_latents = torch.empty([sz, H.latent_dim], dtype=torch.float32)
         self.last_selected_latents = torch.empty([sz, H.latent_dim], dtype=torch.float32)
+
+        # Reverse IMLE: (latent, dataset index of its nearest real) pairs of the current resample, same on all ranks.
+        self.reverse_imle = bool(getattr(H, 'reverse_imle', False))
+        self.rev_latents, self.rev_targets, self.rev_metrics = None, None, {}
+        if self.reverse_imle:  # own generator: the pool noise is the same with and without reverse pairs
+            self._rev_gen = torch.Generator(device=self.device).manual_seed(int(H.seed) + 7919 * (self.rank + 1))
 
         blocks = parse_layer_string(H.dec_blocks)
         self.block_res = [s[0] for s in blocks]
@@ -124,6 +155,10 @@ class Sampler:
                                                  getattr(H, 'mae_loss_scale', 1.0))
             if getattr(H, 'mae_bf16', False):
                 self.mae_net.to(torch.bfloat16)   # only ever called under autocast
+            if getattr(H, 'compile', False):
+                # The MAE feature loss (85 feature keys, small kernels) dominates the step when eager:
+                # measured 1.55x faster training step with MAE-640 at n_batch 64.
+                self.mae_net = torch.compile(self.mae_net)
             if is_main_process():
                 print(f'\n[mae] Latent-space Drifting MAE features enabled (loss coef={self.mae_coef}, '
                       f'search={self.mae_search}, latent_loss_coef={float(getattr(H, "latent_loss_coef", 1.0))}, '
@@ -301,7 +336,7 @@ class Sampler:
     def pseudo_huber(self, diff):
         return 2.0 * self.H.huber_delta**2 * (torch.sqrt(1 + (diff / (self.H.huber_delta)**2)) - 1)
 
-    def calc_loss(self, inp, tar, use_mean=True, logging=False):
+    def calc_loss(self, inp, tar, use_mean=True, logging=False, per_sample=False):
         if self.H.loss_type == 'huber':
             per_elem = self.pseudo_huber((inp - tar) ** 2)
         elif self.H.loss_type == 'pseudo_l1':
@@ -320,6 +355,8 @@ class Sampler:
         else:
             per_elem = self.l2_loss(inp, tar)
 
+        if per_sample:
+            return per_elem.flatten(1).mean(dim=1) if per_elem.dim() > 1 else per_elem
         return per_elem.mean()
 
     def _robust_lpips(self, d):
@@ -393,7 +430,7 @@ class Sampler:
         with autocast(device_type='cuda', enabled=False):
             return self.dino_net(img_inp.float(), img_tar.float()).mean()
 
-    def calc_mae_loss(self, inp, tar):
+    def calc_mae_loss(self, inp, tar, per_sample=False):
         """Drifting latent-MAE feature distance (helpers/mae_feature.py) between the predicted and
         target latents directly -- no decode. The MAE runs under the training autocast dtype (the
         official extractor is bf16); the per-feature loss itself is fp32."""
@@ -401,6 +438,8 @@ class Sampler:
             return torch.zeros((), device=inp.device, dtype=torch.float32)
 
         with autocast(device_type='cuda', dtype=self.H.amp_dtype_torch):
+            if per_sample:
+                return self.mae_net(inp, tar.detach(), per_sample=True)
             return self.mae_net(inp, tar.detach())
 
     def resample_pool(self, gen, class_condition=None):
@@ -723,6 +762,13 @@ class Sampler:
             # Per-class NN search using the fused buffers
             all_local_indices = []
             rs_stats = torch.zeros(2, dtype=torch.float64, device=self.device)  # [rejected, pool total]
+            if self.reverse_imle:
+                n_rev = self.H.reverse_imle_n
+                rev_latents = torch.zeros(self.num_classes * n_rev, self.H.latent_dim, device=self.device)
+                rev_targets = torch.zeros(self.num_classes * n_rev, dtype=torch.long, device=self.device)
+                rev_filled = torch.zeros(self.num_classes * n_rev, dtype=torch.long, device=self.device)
+                # sums over classes: [classes, coverage, top share, mean dist, worst-15% dist, distinct rev targets]
+                rev_stats = torch.zeros(6, dtype=torch.float64, device=self.device)
             for i, class_id in enumerate(self.local_classes):
                 start_pool = i * self.pool_size_per_class
                 end_pool   = start_pool + self.pool_size_per_class
@@ -735,6 +781,8 @@ class Sampler:
                 n_real = ds_end - ds_start
                 class_ds_feats = self._dataset_proj_gpu[ds_start:ds_end]  # [n_real, dci_dim]
                 dists = torch.cdist(class_ds_feats, pool_feats)  # [n_real, pool_size]
+                if self.reverse_imle:
+                    own_dist, own_real = dists.min(dim=0)  # each sample's nearest real (before the rejection offset)
 
                 if self.use_rs_imle:
                     # Exact RS-IMLE rejection: drop every sample within epsilon of any image in the class.
@@ -762,6 +810,20 @@ class Sampler:
                 new_latents = pool_latents.index_select(0, local_indices)  # float32, no precision loss
                 comm_latents[ds_start:ds_end] = new_latents
 
+                if self.reverse_imle:
+                    pick, tgt = select_reverse_pairs(own_dist, own_real, local_indices, n_rev,
+                                                     self.H.reverse_imle_worst, self.H.reverse_imle_max_per_image,
+                                                     self._rev_gen)
+                    slot = slice(class_id * n_rev, (class_id + 1) * n_rev)
+                    rev_latents[slot] = pool_latents.index_select(0, pick)
+                    rev_targets[slot] = ds_start + tgt
+                    rev_filled[slot] = 1
+                    share = torch.bincount(own_real, minlength=n_real).double() / own_real.numel()
+                    worst15 = own_dist.topk(max(1, round(0.15 * own_dist.numel()))).values
+                    rev_stats += torch.stack([share.new_ones(()), (share > 0).double().mean(), share.max(),
+                                              own_dist.double().mean(), worst15.double().mean(),
+                                              share.new_tensor(tgt.unique().numel() / n_rev)])
+
         gen.train()
 
         if all_local_indices:
@@ -779,6 +841,22 @@ class Sampler:
             self.rs_reject_pct = 100.0 * rs_stats[0].item() / max(rs_stats[1].item(), 1.0)
             if is_main_process():
                 print(f"[rs-imle] epsilon={self.rs_radius} rejected {self.rs_reject_pct:.2f}% of pool")
+        if self.reverse_imle:
+            for t in (rev_latents, rev_targets, rev_filled, rev_stats):
+                torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM)
+            keep = rev_filled.bool()  # classes without data contribute no pairs
+            self.rev_latents, self.rev_targets = rev_latents[keep].cpu(), rev_targets[keep].cpu()
+            n_cls, cover, top, d_mean, d_worst, distinct = rev_stats.tolist()
+            self.rev_metrics = {
+                'pool_coverage': cover / n_cls,    # share of a class's real images that own >= 1 pool sample; falls on collapse
+                'pool_top_share': top / n_cls,     # largest share of a class pool owned by one image; rises on collapse
+                'pool_dist': d_mean / n_cls,       # mean L2 from a pool sample to its nearest real
+                'pool_dist_worst15': d_worst / n_cls,  # same, over the farthest 15%: should fall if reverse IMLE works
+                'rev_distinct': distinct / n_cls,  # distinct target images / reverse pairs
+            }
+            if is_main_process():
+                print(f"[reverse-imle] {len(self.rev_targets)} pairs; " +
+                      ', '.join(f'{k}={v:.4g}' for k, v in self.rev_metrics.items()))
         full_updated_latents = comm_latents.float()
 
         perturbation = self.H.imle_perturb_coef * torch.randn(

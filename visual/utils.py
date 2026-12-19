@@ -134,7 +134,10 @@ def _iter_generated(H, imle, sampler, n_samp):
     indices = list(range(rank, n_samp, world_size))
     n_local = len(indices)
 
+    was_training = imle.training
     imle.eval()
+
+    device = sampler.device
 
     num_classes = getattr(H, 'num_classes', 0)
     ae_batch = getattr(H, 'ae_batch', H.imle_batch)
@@ -144,21 +147,21 @@ def _iter_generated(H, imle, sampler, n_samp):
             current_batch_size = min(ae_batch, n_local - i)
             # Generate random latent vectors for the current batch
             latent_batch = torch.randn([current_batch_size, H.latent_dim], dtype=torch.float32,
-                                       device=imle.device,
+                                       device=device,
                                        generator=sampler.generator_seed)
             # latent_batch.normal_()  # Reinitialize latent_batch from normal distribution
             # For conditional models, assign class labels round-robin across the batch
             if num_classes > 0:
                 condition = torch.tensor(
                     [indices[i + j] % num_classes for j in range(current_batch_size)],
-                    dtype=torch.long, device=imle.device)
+                    dtype=torch.long, device=device)
             else:
                 condition = None
             # Generate samples using the provided sampler
             samp = sampler.sample(latent_batch, imle, None, condition=condition)
             yield indices[i:i + current_batch_size], samp
 
-    imle.train()
+    imle.train(was_training)  # the EMA model stays in eval mode
 
 def _patch_max_sharpness_batch(imgs_uint8_rgb, patch_size):
     """

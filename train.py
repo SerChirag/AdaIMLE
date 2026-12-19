@@ -58,14 +58,19 @@ def print_seed(device):
     cuda_seed = torch.cuda.initial_seed()
     print(f"Device {device} CPU seed = {cpu_seed}, GPU seed = {cuda_seed} \n")
 
-def training_step_imle(H, targets_bchw, latents, labels, imle, sampler, scaler):
+def training_step_imle(H, targets_bchw, latents, labels, imle, sampler, scaler, weights=None):
+    """One forward/backward. ``weights`` (B,), used with --reverse_imle: per-pair loss weights; the two returned
+    (unweighted) losses are then per-pair vectors instead of batch means."""
     loss_fn = sampler.calc_loss
+    per_pair = weights is not None
+    reduce = (lambda v: (v * weights).mean()) if per_pair else (lambda v: v)
 
     # torch.autograd.set_detect_anomaly(True)  # Enable anomaly detection
     with autocast(device_type='cuda', dtype=H.amp_dtype_torch):
         px_z = imle(latents, labels, train=True)
-        loss = loss_fn(px_z[-1], targets_bchw)
+        loss = loss_fn(px_z[-1], targets_bchw, per_sample=per_pair)
         loss_measure = loss.detach().clone()
+        loss = reduce(loss)
         num_resolutions = 1
 
         if(H.use_multi_res):
@@ -119,7 +124,7 @@ def training_step_imle(H, targets_bchw, latents, labels, imle, sampler, scaler):
         full_res = targets_bchw.shape[-1]
         mae_loss = torch.zeros((), device=loss.device)
         if full_res in mae_res:
-            mae_loss = sampler.calc_mae_loss(px_z[-1], targets_bchw)
+            mae_loss = sampler.calc_mae_loss(px_z[-1], targets_bchw, per_sample=per_pair)
         perc_measure = mae_loss.detach().clone()   # logged mean_mae: full-res tap only, comparable across --mae_res
         # Lower-res taps: the tap and its downsampled target (as in the multi-res L2 above) are both
         # upsampled back to the MAE's input size, so they blur alike and a match still scores 0.
@@ -130,8 +135,8 @@ def training_step_imle(H, targets_bchw, latents, labels, imle, sampler, scaler):
             targets_scale = F.interpolate(targets_bchw, size=(res, res), antialias=True,
                                           mode='bicubic', align_corners=H.align_corners)
             up = lambda t: F.interpolate(t, size=(full_res, full_res), mode='bicubic', align_corners=H.align_corners)
-            mae_loss = mae_loss + sampler.calc_mae_loss(up(px_z_scale.float()), up(targets_scale))
-        loss = loss.float() + H.mae_coef * mae_loss
+            mae_loss = mae_loss + sampler.calc_mae_loss(up(px_z_scale.float()), up(targets_scale), per_sample=per_pair)
+        loss = loss.float() + H.mae_coef * reduce(mae_loss)
 
     loss = loss / (H.accumulation_steps)
 
@@ -204,18 +209,16 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
     # (same permutation, same wrap-around padding, same rank stride) so batch composition
     # and step count per rank are unchanged -- the latter matters for DDP, where a rank
     # running a different number of steps would hang at the gradient all-reduce.
-    samples_per_rank = math.ceil(train_len / H.world_size)
-    padded_len = samples_per_rank * H.world_size
-
     labels_gpu = H.labels.to(device) if (H.num_classes > 0 and H.labels is not None) else None
 
-    def epoch_index_batches(ep):
+    def epoch_index_batches(ep, n_pairs):
+        padded_len = math.ceil(n_pairs / H.world_size) * H.world_size
         g = torch.Generator()
         g.manual_seed(H.seed + ep)
-        order = torch.randperm(train_len, generator=g)
-        pad = padded_len - train_len
+        order = torch.randperm(n_pairs, generator=g)
+        pad = padded_len - n_pairs
         if pad > 0:
-            order = torch.cat([order, order.repeat(math.ceil(pad / train_len))[:pad]])
+            order = torch.cat([order, order.repeat(math.ceil(pad / n_pairs))[:pad]])
         rank_order = order[H.local_rank:padded_len:H.world_size]
         for start in range(0, rank_order.numel(), H.n_batch):
             yield rank_order[start:start + H.n_batch]
@@ -267,10 +270,25 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
         accum_counter = 0
         imle.zero_grad(set_to_none=True)
 
-        for indices in epoch_index_batches(epoch):
-            idx_gpu = indices.to(device, non_blocking=True)
+        # Pairs of this epoch. Pair i < train_len is the forward match of real image i. With --reverse_imle the
+        # (latent, nearest real) reverse pairs follow, shuffled into the same batches and weighted by reverse_imle_coef.
+        pair_latents, pair_targets, n_pairs = sampler.selected_latents, None, train_len
+        if sampler.reverse_imle:
+            pair_latents = torch.cat([sampler.selected_latents, sampler.rev_latents])
+            pair_targets = torch.cat([torch.arange(train_len), sampler.rev_targets])
+            n_pairs = len(pair_targets)
+            pair_sums = torch.zeros(2, 3, device=device)  # rows forward / reverse: [latent loss, perceptual loss, pairs]
+
+        for indices in epoch_index_batches(epoch, n_pairs):
+            weights = None
+            if pair_targets is None:
+                idx_gpu = indices.to(device, non_blocking=True)
+            else:
+                idx_gpu = pair_targets.index_select(0, indices).to(device, non_blocking=True)
+                is_rev = (indices >= train_len).to(device, non_blocking=True)
+                weights = torch.where(is_rev, float(H.reverse_imle_coef), 1.0)
             labels = labels_gpu.index_select(0, idx_gpu) if labels_gpu is not None else None
-            latents = sampler.selected_latents.index_select(0, indices).to(device, non_blocking=True)
+            latents = pair_latents.index_select(0, indices).to(device, non_blocking=True)
             flat_target = proj_table.index_select(0, idx_gpu)
             target_bchw = flat_target.view(
                 flat_target.shape[0],
@@ -283,8 +301,12 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             grad_sync_context = nullcontext() if should_sync_grads or not hasattr(imle, 'no_sync') else imle.no_sync()
             with grad_sync_context:
                 loss, perc_loss = training_step_imle(H, target_bchw, latents, labels,
-                                                     imle, sampler, scaler)
+                                                     imle, sampler, scaler, weights=weights)
 
+            if weights is not None:
+                per_pair = torch.stack([loss.float(), perc_loss.float().expand_as(loss), torch.ones_like(loss).float()], dim=1)
+                pair_sums.index_add_(0, is_rev.long(), per_pair)
+                loss, perc_loss = loss.mean(), perc_loss.mean()
             epoch_loss_sum.add_(loss)
             epoch_perc_sum.add_(perc_loss)
             epoch_iter_count += 1
@@ -338,6 +360,13 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
 
         total_batches = total_batches_tensor.item()
         mean_loss = epoch_loss_tensor.item() / total_batches
+        mean_perc = epoch_perc_sum.item() / total_batches
+        rev_metrics = {}
+        if sampler.reverse_imle:  # mean_loss / mean_mae stay forward-only, comparable with runs without reverse pairs
+            dist.all_reduce(pair_sums, op=dist.ReduceOp.SUM)
+            (f_lat, f_perc, f_n), (r_lat, r_perc, r_n) = pair_sums.tolist()
+            mean_loss, mean_perc = f_lat / f_n, f_perc / f_n
+            rev_metrics = {'rev_loss': r_lat / max(r_n, 1), 'rev_mae': r_perc / max(r_n, 1), **sampler.rev_metrics}
 
         base_model = imle.module if hasattr(imle, 'module') else imle
         class_emb_norm = base_model.decoder.class_embedding.weight.norm(dim=1).mean().item() if hasattr(base_model.decoder, 'class_embedding') else 0.0
@@ -350,17 +379,19 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             'gpu_peak_gb': torch.cuda.max_memory_allocated() / 1e9,  # peak GPU allocation so far on this rank
         }
         if H.lpips_coef > 0.0:
-            metrics['mean_lpips'] = epoch_perc_sum.item() / total_batches
+            metrics['mean_lpips'] = mean_perc
         elif H.dino_coef > 0.0:
-            metrics['mean_dino'] = epoch_perc_sum.item() / total_batches
+            metrics['mean_dino'] = mean_perc
         elif H.mae_coef > 0.0:
-            metrics['mean_mae'] = epoch_perc_sum.item() / total_batches
+            metrics['mean_mae'] = mean_perc
+        metrics.update(rev_metrics)
         if sampler.use_rs_imle:
             metrics['rs_reject_pct'] = sampler.rs_reject_pct
 
         if (epoch > 0 and epoch % H.fid_freq == 0):
             n_fid = min(H.fid_n_samples, train_len * H.fid_factor)
             in_memory = H.fid_in_memory and H.autoencoder_decode_for_metrics
+            fid_model = ema_imle if H.fid_use_ema else imle
             if in_memory:
                 # No PNGs: same samples and preprocessing as the folder path, scored from RAM.
                 if mem_metrics is None:
@@ -369,9 +400,9 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
                                                   getattr(H, 'fid_inception_weights', '') or None)
                     else:
                         mem_metrics = InMemoryMetrics(f'{H.data_root}/img', device)
-                mem_scores = mem_metrics.score(generate_in_memory(H, imle, sampler, n_fid))
+                mem_scores = mem_metrics.score(generate_in_memory(H, fid_model, sampler, n_fid))
             else:
-                generate_and_save(H, imle, sampler, n_fid)
+                generate_and_save(H, fid_model, sampler, n_fid)
             safe_barrier()
             if(is_main_process()):
                 if not H.autoencoder_decode_for_metrics:

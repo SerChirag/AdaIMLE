@@ -395,6 +395,15 @@ def add_imle_arguments(parser):
     parser.add_argument('--use_rs_imle', default=False, type=lambda x: bool(strtobool(x)))
     parser.add_argument('--rs_radius', type=float, default=0.0)  # fixed rejection radius epsilon
 
+    # Reverse IMLE (class-conditional only): besides every real image pulling its matched sample (IMLE), some of the
+    # UNMATCHED pool samples are pulled toward their own nearest real image, with the same losses. Targets samples
+    # far from all data, which plain IMLE never corrects. Watch pool_coverage / pool_top_share for mode collapse.
+    parser.add_argument('--reverse_imle', default=False, type=lambda x: bool(strtobool(x)))
+    parser.add_argument('--reverse_imle_n', type=int, default=50)         # reverse pairs per class per resample
+    parser.add_argument('--reverse_imle_coef', type=float, default=1.0)   # loss weight of a reverse pair (forward pair = 1)
+    parser.add_argument('--reverse_imle_worst', type=int, default=150)    # draw them at random from the this-many farthest unmatched samples of the class; 0 = from all unmatched
+    parser.add_argument('--reverse_imle_max_per_image', type=int, default=1)  # reverse pairs a single real image may attract per resample (exceeded only if needed to reach reverse_imle_n); 0 = no cap
+
     parser.add_argument('--num_classes', type=int, default=0,
                         help='Number of classes for conditional generation. 0 = unconditional.')
     parser.add_argument('--pool_size_per_class', type=int, default=0,
@@ -425,6 +434,8 @@ def add_imle_arguments(parser):
     parser.add_argument('--ppl_save_name', type=str, default='ppl')
     parser.add_argument("--fid_factor", type=int, default=5, help="number of the samples for calculating FID")
     parser.add_argument("--fid_freq", type=int, default=500, help="frequency of calculating fid")
+    parser.add_argument('--fid_use_ema', default=False, type=lambda x: bool(strtobool(x)),
+                        help="score the EMA weights instead of the raw ones in the in-training FID (and so in best_fid)")
     parser.add_argument('--fid_in_memory', default=True, type=lambda x: bool(strtobool(x)),
                         help="in-training FID / precision / recall on in-memory samples "
                              "(helpers/inmemory_metrics.py, same numbers as the folder pipeline); "

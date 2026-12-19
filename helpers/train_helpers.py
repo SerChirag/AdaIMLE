@@ -326,6 +326,13 @@ def set_up_hyperparams(s=None):
         raise ValueError('--mae_coef / --mae_search need the sd-vae-ft-mse latents the Drifting MAE was trained on: pass '
                          '--autoencoder_name_or_path stabilityai/sd-vae-ft-mse (--autoencoder_type kl '
                          'defaults to zelaki/eq-vae).')
+    if getattr(H, 'reverse_imle', False):
+        if getattr(H, 'num_classes', 0) <= 0:
+            raise ValueError('--reverse_imle is only implemented for class-conditional training (--num_classes > 0).')
+        if H.lpips_coef > 0.0 or getattr(H, 'dino_coef', 0.0) > 0.0 or H.use_multi_res:
+            raise ValueError('--reverse_imle supports the latent loss and --mae_coef only (no LPIPS, DINO or multi-res).')
+        if H.reverse_imle_n < 1 or H.reverse_imle_coef < 0.0:
+            raise ValueError('--reverse_imle needs --reverse_imle_n >= 1 and --reverse_imle_coef >= 0.')
     if getattr(H, 'latent_loss_coef', 1.0) == 0.0 and all(c == 0.0 for c in perc_coefs):
         raise ValueError('--latent_loss_coef, --lpips_coef, --dino_coef and --mae_coef are all 0: the training '
                          'loss would be identically zero and no gradients would flow.')

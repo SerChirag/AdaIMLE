@@ -230,7 +230,12 @@ def set_up_data(H):
     H.global_batch_size = H.n_batch * get_world_size()
     effective_len = H.subset_len if H.subset_len != -1 else train_len
     H.train_len = effective_len
-    H.total_iters = H.num_epochs * ((effective_len + H.global_batch_size - 1) // H.global_batch_size)
+    # Optimizer steps (what the LR scheduler counts): one per accumulation_steps micro-batches.
+    step_batch = H.global_batch_size * H.accumulation_steps
+    n_pairs = effective_len
+    if getattr(H, 'reverse_imle', False):  # extra (sample -> nearest real) pairs, trained in the same epoch
+        n_pairs += H.reverse_imle_n * int(torch.unique(torch.as_tensor(H.labels)).numel())
+    H.total_iters = H.num_epochs * ((n_pairs + step_batch - 1) // step_batch)
 
     if H.subset_len != -1:
         g = torch.Generator()
