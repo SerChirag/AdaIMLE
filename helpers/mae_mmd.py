@@ -110,6 +110,7 @@ class MAEMMD:
         self.coef = float(H.mmd_coef)
         self.bws = tuple(float(b) for b in str(getattr(H, 'mmd_bandwidths', '1.0')).split(','))
         self.sets = str(getattr(H, 'mmd_sets', 'all'))
+        self.s12_weight = float(getattr(H, 'mmd_stage12_weight', 1.0))
         self.W = dist.get_world_size() if dist.is_initialized() else 1
         self.rank = dist.get_rank() if dist.is_initialized() else 0
         self.G = int(H.mmd_gpus_per_class)
@@ -151,9 +152,14 @@ class MAEMMD:
         return self.real_table.index_select(0, rows).view(len(rows), H.image_channels, H.latent_spatial_size,
                                                           H.latent_spatial_size)
 
-    def _setup(self, keys, scales, centres):
-        """keys: the feature sets; scales (n_sets,); centres: key -> (T, D). Groups same-shaped sets."""
+    def _setup(self, keys, scales, centres, weights=None):
+        """keys: the feature sets; scales (n_sets,); centres: key -> (T, D); weights (n_sets,) per-set loss weights
+        (default: --mmd_stage12_weight on the stage-1-2 sets, 1 elsewhere). Groups same-shaped sets."""
         self.keys, self.scales, self.centres = list(keys), scales, centres
+        if weights is None:
+            s12 = SET_FILTERS['stage12']
+            weights = [self.s12_weight if s12(k) else 1.0 for k in self.keys]
+        self.set_w = torch.as_tensor(weights, dtype=torch.float32, device=scales.device)
         by_shape = {}
         for i, k in enumerate(self.keys):
             by_shape.setdefault(tuple(centres[k].shape), []).append(i)
@@ -194,7 +200,7 @@ class MAEMMD:
         self._setup(keys, scales, {k: c.view(s) for k, c, s in
                                    zip(keys, centres.split([math.prod(s) for s in shapes]), shapes)})
         if logprint is not None and self.rank == 0:
-            logprint(f'[mmd] {len(self.keys)} feature sets ({self.sets}) in {len(self.groups)} shape groups, scales min/median/max '
+            logprint(f'[mmd] {len(self.keys)} feature sets ({self.sets}, stage-1-2 weight {self.s12_weight:g}) in {len(self.groups)} shape groups, scales min/median/max '
                      f'{scales.min().item():.4g}/{scales.median().item():.4g}/{scales.max().item():.4g}; '
                      f'{self.n_classes_step} classes per step, {self.H.mmd_n_gen} generated + '
                      f'{self.H.mmd_n_real} real per class, kernel widths {self.bws}, coef {self.coef}')
@@ -254,13 +260,14 @@ class MAEMMD:
                 g_loc, r = self._stack(f_gen, idx), self._stack(f_real, idx)
                 gg, gr = self.terms(g_loc, c_all, r, ce, sc, self._self_cols, self.bws)   # (S, B) each
                 rr = group_rr(r, ce, sc, self.bws)
-                # gradient surrogate: x2 on the gen-gen term because the partner of each pair is held fixed
-                total = total + (2.0 * gg / (N * (N - 1)) - 2.0 * gr / G).sum()
+                # gradient surrogate: x2 on the gen-gen term because the partner of each pair is held fixed;
+                # sets enter with their weight (weighted mean over sets)
                 ix = torch.as_tensor(idx, device=self.device)
+                total = total + (self.set_w[ix, None] * (2.0 * gg / (N * (N - 1)) - 2.0 * gr / G)).sum()
                 stats[0, ix] = (gg.detach() / (N * (N - 1)) + rr / G - 2.0 * gr.detach() / G).sum(1)
                 stats[1:1 + B, ix] = gr.detach().T
                 stats[1 + B:, ix] = (gg.detach() / (n * (N - 1))).T
-        return G * total / len(self.keys), stats
+        return G * total / self.set_w.sum(), stats
 
     def epoch_metrics(self, stats_sum, n_steps):
         """stats_sum: (1 + 2B, n_sets) sum over this GPU's steps of loss()'s stats. Collective: call on every rank."""
@@ -270,7 +277,9 @@ class MAEMMD:
         n_steps = max(n_steps, 1)
         B = len(self.bws)
         per_set = s[0] / (self.n_classes_step * n_steps)      # MMD^2 per set, mean over classes and steps
-        out = {'mmd': per_set.mean().item(), 'mmd_set_max': per_set.max().item()}
+        w = self.set_w.to(per_set.dtype)
+        out = {'mmd': ((w * per_set).sum() / w.sum()).item(),   # weighted as in the loss
+               'mmd_unweighted': per_set.mean().item(), 'mmd_set_max': per_set.max().item()}
         for j, b in enumerate(self.bws):
             sfx = '' if j == 0 else f'_w{b:g}'
             k_real = s[1 + j] / (self.W * n_steps)

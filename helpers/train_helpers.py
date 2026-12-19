@@ -348,6 +348,8 @@ def set_up_hyperparams(s=None):
             raise ValueError('--mmd_bandwidths must be comma-separated positive widths, e.g. 1.0,0.5.')
         if str(getattr(H, 'mmd_sets', 'all')) not in ('all', 'stage1', 'stage12'):
             raise ValueError('--mmd_sets must be all, stage1 or stage12.')
+        if getattr(H, 'mmd_stage12_weight', 1.0) <= 0.0:
+            raise ValueError('--mmd_stage12_weight must be > 0.')
     if getattr(H, 'latent_loss_coef', 1.0) == 0.0 and all(c == 0.0 for c in perc_coefs):
         raise ValueError('--latent_loss_coef, --lpips_coef, --dino_coef and --mae_coef are all 0: the training '
                          'loss would be identically zero and no gradients would flow.')

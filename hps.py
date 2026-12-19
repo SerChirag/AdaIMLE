@@ -412,7 +412,8 @@ def add_imle_arguments(parser):
     parser.add_argument('--mmd_n_gen', type=int, default=128)            # generated samples per class per step (split over those GPUs)
     parser.add_argument('--mmd_n_real', type=int, default=200)           # real images per class per step (split over those GPUs)
     parser.add_argument('--mmd_bandwidths', type=str, default='1.0')     # comma-separated RBF widths, summed (x the per-set median distance)
-    parser.add_argument('--mmd_sets', type=str, default='all', choices=['all', 'stage1', 'stage12'])  # MAE feature sets MMD uses: all 85, stage 1 (conv1 + layer1, 32x32), or stages 1-2
+    parser.add_argument('--mmd_sets', type=str, default='all', choices=['all', 'stage1', 'stage12'])
+    parser.add_argument('--mmd_stage12_weight', type=float, default=1.0)  # loss weight of the stage-1-2 sets (others 1): weighted mean over sets  # MAE feature sets MMD uses: all 85, stage 1 (conv1 + layer1, 32x32), or stages 1-2
 
     parser.add_argument('--num_classes', type=int, default=0,
                         help='Number of classes for conditional generation. 0 = unconditional.')
