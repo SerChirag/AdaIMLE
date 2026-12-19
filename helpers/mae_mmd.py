@@ -287,3 +287,144 @@ class MAEMMD:
             out.update({f'mmd_k_real_min{sfx}': k_real.min().item(), f'mmd_k_real_med{sfx}': k_real.median().item(),
                         f'mmd_k_real_max{sfx}': k_real.max().item(), f'mmd_k_gen_med{sfx}': k_gen.median().item()})
         return out
+
+
+def image_level(k, v):
+    """Sets with one token per image (each map's overall mean and std, norm_x), without the 4x4-patch stats of the 4x4
+    stage-4 maps (a 4x4 patch there is the whole map: duplicates of their mean / std)."""
+    return v.shape[1] == 1 and not k.endswith(('_mean_4', '_std_4'))
+
+
+class MAEGlobalMMD:
+    """Global MMD regularizer (--mmd_global_coef > 0): unbiased MMD^2 between generated and real images pooled over all
+    classes, on the MAE's image-level features (25 sets for 32x32 latents).
+
+    Each step every GPU generates --mmd_global_n_gen fresh samples with random labels (with gradients, in the same
+    generator forward as the IMLE pairs) and takes --mmd_global_n_real random training images of any class. Each set is
+    centred on its mean real feature and divided by the median distance between real images of random classes (both
+    fixed at startup, identical on every GPU); RBF with sigma = 1; equal-weight mean over sets. The (small) image-level
+    features of all GPUs are all-gathered; each GPU keeps gradients through its own samples, with the factor 2 for the
+    gen-gen pairs whose partner is held fixed, and its loss is multiplied by world_size so that the DDP average is the
+    gradient of the global MMD^2."""
+
+    def __init__(self, H, mae, real_table, class_ranges, device, logprint=None, feat=None, n_cal=512):
+        self.H, self.mae, self.real_table, self.device = H, mae, real_table, device
+        self.coef = float(H.mmd_global_coef)
+        self.W = dist.get_world_size() if dist.is_initialized() else 1
+        self.rank = dist.get_rank() if dist.is_initialized() else 0
+        self.n_gen, self.n_real = int(H.mmd_global_n_gen), int(H.mmd_global_n_real)
+        if self.W * self.n_gen < 2 or self.W * self.n_real < 2:
+            raise ValueError('--mmd_global_n_gen and --mmd_global_n_real must give >= 2 samples over all GPUs.')
+        self.classes = torch.tensor(sorted(c for c, (s, e) in class_ranges.items() if e > s), device=device)
+        self.feat = feat if feat is not None else (
+            torch.compile(self._features) if getattr(H, 'compile', False) else self._features)
+        self.zgen = torch.Generator(device=device).manual_seed(int(H.seed) + 15485863 * (self.rank + 1))
+        self.cgen = torch.Generator(device=device).manual_seed(int(H.seed) * 31 + 7 + self.rank)
+        self._calibrate(n_cal, logprint)
+        self._self_cols = torch.arange(self.n_gen, device=device) + self.rank * self.n_gen
+
+    def _features(self, x):
+        return self.mae.get_activations(x, **ACT_KWARGS)
+
+    def _latents(self, rows):
+        H = self.H
+        return self.real_table.index_select(0, rows).view(len(rows), H.image_channels, H.latent_spatial_size,
+                                                          H.latent_spatial_size)
+
+    def _setup(self, keys, centres, scales):
+        """keys: the image-level sets; centres: key -> (D,); scales (n_sets,)."""
+        self.keys, self.centres, self.scales = list(keys), centres, scales
+
+    @torch.no_grad()
+    def _calibrate(self, n_cal, logprint):
+        """Centre (mean real feature) and scale (median distance between two real images of random classes) per set,
+        from n_cal random real images per GPU; averaged over GPUs so every GPU holds the same values."""
+        rows = torch.randint(len(self.real_table), (n_cal,), device=self.device, generator=self.cgen)
+        f = {}
+        for i in range(0, n_cal, 64):
+            with autocast(device_type='cuda', dtype=self.H.amp_dtype_torch):
+                out = self.feat(self._latents(rows[i:i + 64]))
+            for k, v in out.items():
+                if image_level(k, v):
+                    f.setdefault(k, []).append(v[:, 0].float())
+        keys = sorted(f)
+        centres, scales = {}, []
+        iu = torch.triu_indices(n_cal, n_cal, 1, device=self.device)
+        for k in keys:
+            v = torch.cat(f[k])
+            c = v.mean(0)
+            with fp32_matmul():
+                d = sqdist((v - c)[None], (v - c)[None])[0][iu[0], iu[1]].sqrt()
+            scales.append(d.median())
+            if dist.is_initialized():
+                dist.all_reduce(c)
+            centres[k] = c / self.W
+        scales = torch.stack(scales).clamp_min(1e-6)
+        if dist.is_initialized():
+            dist.all_reduce(scales)
+        self._setup(keys, centres, scales / self.W)
+        if logprint is not None and self.rank == 0:
+            logprint(f'[gmmd] global MMD on {len(self.keys)} image-level sets, {self.W * self.n_gen} generated (random '
+                     f'labels) + {self.W * self.n_real} real (random) per step, scales min/median/max '
+                     f'{self.scales.min().item():.4g}/{self.scales.median().item():.4g}/{self.scales.max().item():.4g}, '
+                     f'coef {self.coef}')
+
+    def step_inputs(self):
+        """This GPU's noise, random labels and random real latents for one step."""
+        z = torch.randn(self.n_gen, self.H.latent_dim, device=self.device, generator=self.zgen)
+        y = self.classes[torch.randint(len(self.classes), (self.n_gen,), device=self.device, generator=self.cgen)]
+        rows = torch.randint(len(self.real_table), (self.n_real,), device=self.device, generator=self.cgen)
+        return z, y, self._latents(rows)
+
+    def _gather(self, x):
+        if self.W == 1:
+            return x
+        out = torch.empty((self.W * x.shape[0], x.shape[1]), dtype=x.dtype, device=x.device)
+        dist.all_gather_into_tensor(out, x.contiguous())
+        return out
+
+    def loss(self, gen, real):
+        """gen (n_gen, C, S, S) with gradients; real (n_real, C, S, S). Returns (loss, stats): loss already multiplied
+        by world_size (see class docstring); stats (2, n_sets), detached: this GPU's share of each set's MMD^2 value
+        (they sum to the estimate over GPUs) and its mean gen-real kernel."""
+        with autocast(device_type='cuda', dtype=self.H.amp_dtype_torch):
+            f_gen = self.feat(gen)
+            with torch.no_grad():
+                f_real = self.feat(real)
+        N, M, n = self.W * self.n_gen, self.W * self.n_real, self.n_gen
+        stats = torch.zeros(2, len(self.keys), device=self.device)
+        total = 0.0
+        with autocast(device_type='cuda', enabled=False), fp32_matmul():
+            loc = [(f_gen[k][:, 0].float() - self.centres[k]) / self.scales[i] for i, k in enumerate(self.keys)]
+            with torch.no_grad():
+                sizes = [x.shape[1] for x in loc]
+                g_all = self._gather(torch.cat([x.detach() for x in loc], 1)).split(sizes, 1)
+                r_all = self._gather(torch.cat([(f_real[k][:, 0].float() - self.centres[k]) / self.scales[i]
+                                                for i, k in enumerate(self.keys)], 1)).split(sizes, 1)
+            not_self = torch.ones(n, N, device=self.device)
+            not_self[torch.arange(n, device=self.device), self._self_cols] = 0.0
+            off = 1.0 - torch.eye(M, device=self.device)
+            for i, a in enumerate(loc):
+                k_gg = torch.exp(-0.5 * sqdist(a[None], g_all[i][None])[0]) * not_self     # (n, N)
+                k_gr = torch.exp(-0.5 * sqdist(a[None], r_all[i][None])[0])                # (n, M)
+                gg, gr = k_gg.sum(), k_gr.sum()
+                total = total + 2.0 * gg / (N * (N - 1)) - 2.0 * gr / (N * M)
+                with torch.no_grad():
+                    rr = (torch.exp(-0.5 * sqdist(r_all[i][None], r_all[i][None])[0]) * off).sum() / (M * (M - 1))
+                    stats[0, i] = gg / (N * (N - 1)) - 2.0 * gr / (N * M) + rr / self.W
+                    stats[1, i] = gr / (n * M)
+        return self.W * total / len(self.keys), stats
+
+    def epoch_metrics(self, stats_sum, n_steps):
+        """stats_sum: (2, n_sets) sum over this GPU's steps of loss()'s stats. Collective: call on every rank."""
+        s = stats_sum.clone()
+        if dist.is_initialized():
+            dist.all_reduce(s, op=dist.ReduceOp.SUM)
+        n_steps = max(n_steps, 1)
+        per_set = s[0] / n_steps
+        k_real = s[1] / (self.W * n_steps)
+        out = {'gmmd': per_set.mean().item(), 'gmmd_set_max': per_set.max().item(),
+               'gmmd_k_real_med': k_real.median().item()}
+        if 'norm_x' in self.keys:
+            out['gmmd_norm_x'] = per_set[self.keys.index('norm_x')].item()
+        return out

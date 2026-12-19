@@ -350,6 +350,13 @@ def set_up_hyperparams(s=None):
             raise ValueError('--mmd_sets must be all, stage1 or stage12.')
         if getattr(H, 'mmd_stage12_weight', 1.0) <= 0.0:
             raise ValueError('--mmd_stage12_weight must be > 0.')
+    if getattr(H, 'mmd_global_coef', 0.0) > 0.0:
+        if getattr(H, 'num_classes', 0) <= 0:
+            raise ValueError('--mmd_global_coef is only implemented for class-conditional training (--num_classes > 0).')
+        if getattr(H, 'mae_coef', 0.0) <= 0.0:
+            raise ValueError('--mmd_global_coef works in the latent-MAE feature space: it needs --mae_coef > 0.')
+        if H.mmd_global_n_gen < 1 or H.mmd_global_n_real < 1:
+            raise ValueError('--mmd_global_n_gen and --mmd_global_n_real must be >= 1.')
     if getattr(H, 'latent_loss_coef', 1.0) == 0.0 and all(c == 0.0 for c in perc_coefs):
         raise ValueError('--latent_loss_coef, --lpips_coef, --dino_coef and --mae_coef are all 0: the training '
                          'loss would be identically zero and no gradients would flow.')
