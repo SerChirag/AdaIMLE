@@ -299,7 +299,7 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             pair_sums = torch.zeros(2, 3, device=device)  # rows forward / reverse: [latent loss, perceptual loss, pairs]
 
         if mmd is not None:
-            mmd_sum = torch.zeros(3, len(mmd.keys), device=device)
+            mmd_sum = torch.zeros(1 + 2 * len(mmd.bws), len(mmd.keys), device=device)   # MAEMMD.loss's stats rows
 
         for step_in_epoch, indices in enumerate(epoch_index_batches(epoch, n_pairs)):
             weights = None

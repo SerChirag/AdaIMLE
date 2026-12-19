@@ -8,18 +8,23 @@ real images, a disjoint share per GPU.
 
 Features: the 85 sets of MAEResNet.get_activations with the drift-loss settings (the same sets as the paired MAE
 loss): 12 feature maps x {map, mean, std, 2x2 / 4x4 patch means and stds} + norm_x, each a (B, T, D) set of
-per-position tokens. Before the kernel, each set is divided by a fixed scale: the median distance between two real
-images of the same class at the same position (measured once at startup on 32 classes x 64 images, pooled over
-classes and positions). The kernel is then one RBF with sigma = 1, k(x, y) = exp(-|x - y|^2 / 2), applied per set
-and per position.
+per-position tokens. Before the kernel, each set is centred on its mean real feature and divided by a fixed scale:
+the median distance between two real images of the same class at the same position (both measured once at startup
+on 32 classes x 64 images, pooled over classes and positions). The kernel is a sum of RBFs, one per
+--mmd_bandwidths entry b, k(x, y) = sum_b exp(-|x - y|^2 / (2 b^2)), applied per set and per position
+(--mmd_bandwidths 1.0: the single sigma = 1 RBF).
 
 Loss: the unbiased MMD^2 estimate per set and per position,
     MMD^2 = mean_{i != j} k(g_i, g_j) + mean_{r != r'} k(r, r') - 2 mean_{i, r} k(g_i, r),
 averaged over positions and over the 85 sets with equal weight, and over the classes of the step. The generated
 samples of a class are spread over the GPUs of its group: each GPU keeps gradients through its own samples and
-sees the others' (all-gathered within the group) as fixed, with the factor 2 that makes the gen-gen gradient exact.
-The gen-real term uses each GPU's own share of real images (unbiased, no real features are exchanged). The
-real-real term has no gradient (fixed features and sigma); it is only part of the logged value.
+sees the others' (all-gathered within the group, in bf16) as fixed, with the factor 2 that makes the gen-gen
+gradient exact. The gen-real term uses each GPU's own share of real images (unbiased, no real features are
+exchanged). The real-real term has no gradient (fixed features and widths); it is only part of the logged value.
+
+Speed: sets of the same (positions, dims) shape are stacked and processed as one batch (~16 groups instead of 85
+sets), the group math is torch.compile'd with --compile, and the feature exchange runs while the real images go
+through the MAE.
 """
 import math
 from contextlib import contextmanager
@@ -27,9 +32,13 @@ from contextlib import contextmanager
 import torch
 import torch.distributed as dist
 from torch import autocast
-from torch.utils.checkpoint import checkpoint
 
 ACT_KWARGS = dict(patch_mean_size=[2, 4], patch_std_size=[2, 4], use_std=True, use_mean=True, every_k_block=2)
+# --mmd_sets: which MAE feature sets MMD uses. Stage 1 = conv1 + layer1 (32x32 grid, local texture), stage 2 = layer2
+# (16x16); each with all its summaries (map, mean, std, 2x2 / 4x4 patch means and stds).
+SET_FILTERS = {'all': lambda k: True,
+               'stage1': lambda k: k.startswith(('conv1', 'layer1')),
+               'stage12': lambda k: k.startswith(('conv1', 'layer1', 'layer2'))}
 
 
 @contextmanager
@@ -44,31 +53,51 @@ def fp32_matmul():
 
 
 def sqdist(a, b):
-    """(T, n, D) x (T, m, D) float32 -> (T, n, m) squared distances (no sqrt: finite gradient at 0)."""
+    """(K, n, D) x (K, m, D) float32 -> (K, n, m) squared distances (no sqrt: finite gradient at 0)."""
     return (a.pow(2).sum(-1, keepdim=True) + b.pow(2).sum(-1).unsqueeze(1)
             - 2.0 * torch.bmm(a, b.transpose(1, 2))).clamp_min(0.0)
 
 
-def set_terms(g_loc, g_all_cs, real, mu, scale, self_cols):
-    """Kernel terms of one feature set, in fp32.
+def _flat(x, centre, scale):
+    """(S, m, T, D) features of S same-shaped sets -> centred, scaled fp32 (S*T, m, D): one batch per set and position."""
+    S, m, T, D = x.shape
+    x = (x.float() - centre.unsqueeze(1)) / scale.view(S, 1, 1, 1)
+    return x.permute(0, 2, 1, 3).reshape(S * T, m, D)
 
-    g_loc (n, T, D) this GPU's generated features (with grad); g_all_cs (N, T, D) all generated features of the
-    class, already centred and scaled (detached; this GPU's own rows at self_cols); real (R, T, D); mu (T, D) the
-    set's fixed centre (mean real feature, the same on every GPU: only reduces cancellation in sqdist); scale: the
-    set's fixed distance scale.
-    Returns (gg_sum, gr_mean): per-position sum over i in g_loc, j != i in g_all of k(g_i, g_j), and per-position
-    mean over (i, r) of k(g_i, r), both averaged over positions."""
-    with fp32_matmul():
-        a = ((g_loc.float() - mu) / scale).transpose(0, 1)       # (T, n, D)
-        A = g_all_cs.float().transpose(0, 1)                     # (T, N, D)
-        r = ((real.float() - mu) / scale).transpose(0, 1)        # (T, R, D)
-        k_gg = torch.exp(-0.5 * sqdist(a, A))                    # (T, n, N)
-        n, N = k_gg.shape[1], k_gg.shape[2]
-        not_self = torch.ones(n, N, device=k_gg.device, dtype=k_gg.dtype)
-        not_self[torch.arange(n, device=k_gg.device), self_cols] = 0.0
-        gg_sum = (k_gg * not_self).sum(dim=(1, 2)).mean()
-        gr_mean = torch.exp(-0.5 * sqdist(a, r)).mean()
-    return gg_sum, gr_mean
+
+def group_terms(g_loc, g_all_cs, real, centre, scale, self_cols, bws):
+    """Kernel terms of one group of S same-shaped sets, fp32.
+
+    g_loc (S, n, T, D) this GPU's generated features (with grad); g_all_cs (S, N, T, D) all generated features of the
+    class, already centred and scaled (detached; this GPU's own rows at self_cols); real (S, R, T, D); centre
+    (S, T, D) and scale (S,) per set; bws: kernel widths.
+    Returns gg (S, B): per set and width, the sum over i in g_loc, j != i in g_all of k_b(g_i, g_j), averaged over
+    positions; gr (S, B): the mean over (i, r) of k_b(g_i, r), averaged over positions."""
+    S, n, T, _ = g_loc.shape
+    N = g_all_cs.shape[1]
+    a = _flat(g_loc, centre, scale)                                         # (S*T, n, D)
+    A = g_all_cs.float().permute(0, 2, 1, 3).reshape(S * T, N, -1)          # (S*T, N, D)
+    r = _flat(real, centre, scale)                                          # (S*T, R, D)
+    d_gg, d_gr = sqdist(a, A), sqdist(a, r)
+    not_self = torch.ones(n, N, device=a.device, dtype=a.dtype)
+    not_self[torch.arange(n, device=a.device), self_cols] = 0.0
+    gg, gr = [], []
+    for b in bws:
+        c = -0.5 / (b * b)
+        gg.append((torch.exp(c * d_gg) * not_self).sum(dim=(1, 2)).view(S, T).mean(1))
+        gr.append(torch.exp(c * d_gr).mean(dim=(1, 2)).view(S, T).mean(1))
+    return torch.stack(gg, 1), torch.stack(gr, 1)
+
+
+@torch.no_grad()
+def group_rr(real, centre, scale, bws):
+    """(S, B): per set and width, the mean over r != r' of k_b(r, r'), averaged over positions."""
+    S, R, T, _ = real.shape
+    r = _flat(real, centre, scale)
+    d = sqdist(r, r)
+    off = 1.0 - torch.eye(R, device=r.device, dtype=r.dtype)
+    return torch.stack([(torch.exp(-0.5 / (b * b) * d) * off).sum(dim=(1, 2)).view(S, T).mean(1) / (R * (R - 1))
+                        for b in bws], 1)
 
 
 class MAEMMD:
@@ -79,6 +108,8 @@ class MAEMMD:
         self.class_ranges = class_ranges                      # class -> (start, end) rows of real_table
         self.device = device
         self.coef = float(H.mmd_coef)
+        self.bws = tuple(float(b) for b in str(getattr(H, 'mmd_bandwidths', '1.0')).split(','))
+        self.sets = str(getattr(H, 'mmd_sets', 'all'))
         self.W = dist.get_world_size() if dist.is_initialized() else 1
         self.rank = dist.get_rank() if dist.is_initialized() else 0
         self.G = int(H.mmd_gpus_per_class)
@@ -86,6 +117,8 @@ class MAEMMD:
             raise ValueError(f'--mmd_gpus_per_class {self.G} must divide the number of GPUs ({self.W}).')
         if H.mmd_n_gen % self.G or H.mmd_n_real % self.G:
             raise ValueError('--mmd_n_gen and --mmd_n_real must be multiples of --mmd_gpus_per_class.')
+        if min(self.bws) <= 0:
+            raise ValueError('--mmd_bandwidths must all be > 0.')
         self.n_classes_step = self.W // self.G
         self.group, self.pos = divmod(self.rank, self.G)      # which class of the step, which share within it
         self.n_loc = H.mmd_n_gen // self.G
@@ -99,11 +132,14 @@ class MAEMMD:
                 pg = dist.new_group(list(range(g * self.G, (g + 1) * self.G)))
                 if g == self.group:
                     self.pg = pg
-        self.feat = torch.compile(self._features) if getattr(H, 'compile', False) else self._features
+        compile_ = getattr(H, 'compile', False)
+        if compile_:   # group_terms sees ~16 different set shapes
+            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+        self.feat = torch.compile(self._features) if compile_ else self._features
+        self.terms = torch.compile(group_terms) if compile_ else group_terms
         self.zgen = torch.Generator(device=device).manual_seed(int(H.seed) + 104729 * (self.rank + 1))
         self.comm_dtype = torch.bfloat16                      # generated features are shared in bf16 (centred, scaled)
         self._epoch, self._order = None, None
-        self.keys, self.scales = None, None
         self._compute_scales(logprint)
         self._self_cols = torch.arange(self.n_loc, device=device) + self.pos * self.n_loc
 
@@ -114,6 +150,15 @@ class MAEMMD:
         H = self.H
         return self.real_table.index_select(0, rows).view(len(rows), H.image_channels, H.latent_spatial_size,
                                                           H.latent_spatial_size)
+
+    def _setup(self, keys, scales, centres):
+        """keys: the feature sets; scales (n_sets,); centres: key -> (T, D). Groups same-shaped sets."""
+        self.keys, self.scales, self.centres = list(keys), scales, centres
+        by_shape = {}
+        for i, k in enumerate(self.keys):
+            by_shape.setdefault(tuple(centres[k].shape), []).append(i)
+        self.groups = [(idx, torch.stack([centres[self.keys[i]] for i in idx]), scales[idx])
+                       for idx in by_shape.values()]          # (set indices, centres (S, T, D), scales (S,))
 
     @torch.no_grad()
     def _compute_scales(self, logprint, n_cls=32, n_per=64, keep=100_000):
@@ -139,21 +184,20 @@ class MAEMMD:
                 if d.numel() > keep:
                     d = d[torch.randint(d.numel(), (keep,), device=d.device, generator=None)]
                 vals.setdefault(k, []).append(d)
-        self.keys = sorted(vals)
-        scales = torch.stack([torch.cat(vals[k]).median() for k in self.keys]).clamp_min(1e-6)
-        shapes = [sums[k].shape for k in self.keys]
-        centres = torch.cat([(sums[k] / count).flatten() for k in self.keys])
+        keys = [k for k in sorted(vals) if SET_FILTERS[self.sets](k)]
+        scales = torch.stack([torch.cat(vals[k]).median() for k in keys]).clamp_min(1e-6)
+        shapes = [sums[k].shape for k in keys]
+        centres = torch.cat([(sums[k] / count).flatten() for k in keys])
         if dist.is_initialized():                             # identical on every rank
             dist.broadcast(scales, src=0)
             dist.broadcast(centres, src=0)
-        self.scales = scales
-        self.centres = {k: c.view(s) for k, c, s in
-                        zip(self.keys, centres.split([math.prod(s) for s in shapes]), shapes)}
+        self._setup(keys, scales, {k: c.view(s) for k, c, s in
+                                   zip(keys, centres.split([math.prod(s) for s in shapes]), shapes)})
         if logprint is not None and self.rank == 0:
-            logprint(f'[mmd] {len(self.keys)} feature sets, scales min/median/max '
+            logprint(f'[mmd] {len(self.keys)} feature sets ({self.sets}) in {len(self.groups)} shape groups, scales min/median/max '
                      f'{scales.min().item():.4g}/{scales.median().item():.4g}/{scales.max().item():.4g}; '
                      f'{self.n_classes_step} classes per step, {self.H.mmd_n_gen} generated + '
-                     f'{self.H.mmd_n_real} real per class, coef {self.coef}')
+                     f'{self.H.mmd_n_real} real per class, kernel widths {self.bws}, coef {self.coef}')
 
     def step_inputs(self, epoch, step):
         """Noise, labels and real latents of this GPU's MMD share at (epoch, step). The class and the real-image
@@ -173,60 +217,64 @@ class MAEMMD:
         y = torch.full((self.n_loc,), c, dtype=torch.long, device=self.device)
         return z, y, self._latents(rows)
 
-    def _gather(self, cs_loc):
-        """cs_loc: this GPU's generated features per set, centred and scaled, detached, in comm_dtype (n, T, D).
-        Returns all generated features of the class, (N, T, D) per set, this GPU's rows at self._self_cols."""
-        if self.G == 1:
-            return cs_loc
-        shapes = [cs_loc[k].shape[1:] for k in self.keys]
-        flat = torch.cat([cs_loc[k].reshape(self.n_loc, -1) for k in self.keys], dim=1).contiguous()
-        out = torch.empty((self.G * self.n_loc, flat.shape[1]), dtype=flat.dtype, device=flat.device)
-        dist.all_gather_into_tensor(out, flat, group=self.pg)
-        sizes = [math.prod(s) for s in shapes]
-        return {k: p.reshape(self.G * self.n_loc, *s) for k, p, s in zip(self.keys, out.split(sizes, dim=1), shapes)}
+    def _stack(self, f, idx):
+        return torch.stack([f[self.keys[i]] for i in idx])    # (S, m, T, D)
 
     def loss(self, gen, real):
         """gen (n_loc, C, S, S): this GPU's MMD samples, with gradients; real (r_loc, C, S, S).
         Returns (loss, stats): loss is already multiplied by mmd_gpus_per_class, so after DDP averages the gradients
-        over all GPUs it is the gradient of the mean over the step's classes of MMD^2; stats (3, n_sets), detached:
-        this GPU's share of each set's MMD^2 value, its mean gen-real kernel, its mean gen-gen kernel."""
+        over all GPUs it is the gradient of the mean over the step's classes of MMD^2; stats (1 + 2B, n_sets),
+        detached: this GPU's share of each set's MMD^2 value, then per width its mean gen-real kernel, then per width
+        its mean gen-gen kernel."""
+        N, n, G, B = self.G * self.n_loc, self.n_loc, self.G, len(self.bws)
         with autocast(device_type='cuda', dtype=self.H.amp_dtype_torch):
             f_gen = self.feat(gen)
-            with torch.no_grad():
-                f_real = self.feat(real)
-        N, n, G = self.G * self.n_loc, self.n_loc, self.G
-        stats = torch.zeros(3, len(self.keys), device=self.device)
-        with autocast(device_type='cuda', enabled=False):        # kernel math in fp32
-            mus, cs_loc = self.centres, {}
-            with torch.no_grad(), fp32_matmul():
-                for i, k in enumerate(self.keys):
-                    scale = self.scales[i]
-                    rc = ((f_real[k].float() - mus[k]) / scale).transpose(0, 1)           # (T, R, D)
-                    R = rc.shape[1]
-                    k_rr = torch.exp(-0.5 * sqdist(rc, rc))
-                    stats[0, i] = ((k_rr.sum(dim=(1, 2)) - R) / (R * (R - 1))).mean() / G  # real-real share
-                    cs_loc[k] = ((f_gen[k].detach().float() - mus[k]) / scale).to(self.comm_dtype)
-            cs_all = self._gather(cs_loc)
-            total = 0.0
-            for i, k in enumerate(self.keys):
-                gg_sum, gr_mean = checkpoint(set_terms, f_gen[k], cs_all[k], f_real[k], mus[k], self.scales[i],
-                                             self._self_cols, use_reentrant=False)
+        # this GPU's generated features, centred and scaled, packed per sample and shared within the class group
+        # while the real images go through the MAE
+        with torch.no_grad(), autocast(device_type='cuda', enabled=False):
+            cs = [((self._stack(f_gen, idx).detach().float() - ce.unsqueeze(1)) / sc.view(-1, 1, 1, 1))
+                  .to(self.comm_dtype) for idx, ce, sc in self.groups]                  # (S, n, T, D) per group
+            flat = torch.cat([c.permute(1, 0, 2, 3).reshape(n, -1) for c in cs], dim=1).contiguous()
+            work = None
+            if G > 1:
+                out = torch.empty((N, flat.shape[1]), dtype=flat.dtype, device=flat.device)
+                work = dist.all_gather_into_tensor(out, flat, group=self.pg, async_op=True)
+            else:
+                out = flat
+        with torch.no_grad(), autocast(device_type='cuda', dtype=self.H.amp_dtype_torch):
+            f_real = self.feat(real)
+        if work is not None:
+            work.wait()
+        cs_all = [p.reshape(N, *c.shape[0:1], *c.shape[2:]).permute(1, 0, 2, 3)
+                  for p, c in zip(out.split([c.numel() // n for c in cs], dim=1), cs)]   # (S, N, T, D) per group
+        stats = torch.zeros(1 + 2 * B, len(self.keys), device=self.device)
+        total = 0.0
+        with autocast(device_type='cuda', enabled=False), fp32_matmul():
+            for (idx, ce, sc), c_all in zip(self.groups, cs_all):
+                g_loc, r = self._stack(f_gen, idx), self._stack(f_real, idx)
+                gg, gr = self.terms(g_loc, c_all, r, ce, sc, self._self_cols, self.bws)   # (S, B) each
+                rr = group_rr(r, ce, sc, self.bws)
                 # gradient surrogate: x2 on the gen-gen term because the partner of each pair is held fixed
-                total = total + 2.0 * gg_sum / (N * (N - 1)) - 2.0 * gr_mean / G
-                stats[0, i] += gg_sum.detach() / (N * (N - 1)) - 2.0 * gr_mean.detach() / G
-                stats[1, i] = gr_mean.detach()
-                stats[2, i] = gg_sum.detach() / (n * (N - 1))
+                total = total + (2.0 * gg / (N * (N - 1)) - 2.0 * gr / G).sum()
+                ix = torch.as_tensor(idx, device=self.device)
+                stats[0, ix] = (gg.detach() / (N * (N - 1)) + rr / G - 2.0 * gr.detach() / G).sum(1)
+                stats[1:1 + B, ix] = gr.detach().T
+                stats[1 + B:, ix] = (gg.detach() / (n * (N - 1))).T
         return G * total / len(self.keys), stats
 
     def epoch_metrics(self, stats_sum, n_steps):
-        """stats_sum: (3, n_sets) sum over this GPU's steps of loss()'s stats. Collective: call on every rank."""
+        """stats_sum: (1 + 2B, n_sets) sum over this GPU's steps of loss()'s stats. Collective: call on every rank."""
         s = stats_sum.clone()
         if dist.is_initialized():
             dist.all_reduce(s, op=dist.ReduceOp.SUM)
         n_steps = max(n_steps, 1)
+        B = len(self.bws)
         per_set = s[0] / (self.n_classes_step * n_steps)      # MMD^2 per set, mean over classes and steps
-        k_real = s[1] / (self.W * n_steps)
-        k_gen = s[2] / (self.W * n_steps)
-        return {'mmd': per_set.mean().item(), 'mmd_set_max': per_set.max().item(),
-                'mmd_k_real_min': k_real.min().item(), 'mmd_k_real_med': k_real.median().item(),
-                'mmd_k_real_max': k_real.max().item(), 'mmd_k_gen_med': k_gen.median().item()}
+        out = {'mmd': per_set.mean().item(), 'mmd_set_max': per_set.max().item()}
+        for j, b in enumerate(self.bws):
+            sfx = '' if j == 0 else f'_w{b:g}'
+            k_real = s[1 + j] / (self.W * n_steps)
+            k_gen = s[1 + B + j] / (self.W * n_steps)
+            out.update({f'mmd_k_real_min{sfx}': k_real.min().item(), f'mmd_k_real_med{sfx}': k_real.median().item(),
+                        f'mmd_k_real_max{sfx}': k_real.max().item(), f'mmd_k_gen_med{sfx}': k_gen.median().item()})
+        return out

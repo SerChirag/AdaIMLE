@@ -340,6 +340,14 @@ def set_up_hyperparams(s=None):
             raise ValueError('--mmd_coef works in the latent-MAE feature space: it needs --mae_coef > 0 (and --mae_path).')
         if H.mmd_gpus_per_class < 1 or H.mmd_n_gen % H.mmd_gpus_per_class or H.mmd_n_real % H.mmd_gpus_per_class:
             raise ValueError('--mmd_n_gen and --mmd_n_real must be multiples of --mmd_gpus_per_class (>= 1).')
+        try:
+            bws = [float(b) for b in str(H.mmd_bandwidths).split(',')]
+        except ValueError:
+            bws = [0.0]
+        if not bws or min(bws) <= 0.0:
+            raise ValueError('--mmd_bandwidths must be comma-separated positive widths, e.g. 1.0,0.5.')
+        if str(getattr(H, 'mmd_sets', 'all')) not in ('all', 'stage1', 'stage12'):
+            raise ValueError('--mmd_sets must be all, stage1 or stage12.')
     if getattr(H, 'latent_loss_coef', 1.0) == 0.0 and all(c == 0.0 for c in perc_coefs):
         raise ValueError('--latent_loss_coef, --lpips_coef, --dino_coef and --mae_coef are all 0: the training '
                          'loss would be identically zero and no gradients would flow.')
