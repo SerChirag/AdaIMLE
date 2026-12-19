@@ -333,6 +333,13 @@ def set_up_hyperparams(s=None):
             raise ValueError('--reverse_imle supports the latent loss and --mae_coef only (no LPIPS, DINO or multi-res).')
         if H.reverse_imle_n < 1 or H.reverse_imle_coef < 0.0:
             raise ValueError('--reverse_imle needs --reverse_imle_n >= 1 and --reverse_imle_coef >= 0.')
+    if getattr(H, 'mmd_coef', 0.0) > 0.0:
+        if getattr(H, 'num_classes', 0) <= 0:
+            raise ValueError('--mmd_coef is only implemented for class-conditional training (--num_classes > 0).')
+        if getattr(H, 'mae_coef', 0.0) <= 0.0:
+            raise ValueError('--mmd_coef works in the latent-MAE feature space: it needs --mae_coef > 0 (and --mae_path).')
+        if H.mmd_gpus_per_class < 1 or H.mmd_n_gen % H.mmd_gpus_per_class or H.mmd_n_real % H.mmd_gpus_per_class:
+            raise ValueError('--mmd_n_gen and --mmd_n_real must be multiples of --mmd_gpus_per_class (>= 1).')
     if getattr(H, 'latent_loss_coef', 1.0) == 0.0 and all(c == 0.0 for c in perc_coefs):
         raise ValueError('--latent_loss_coef, --lpips_coef, --dino_coef and --mae_coef are all 0: the training '
                          'loss would be identically zero and no gradients would flow.')

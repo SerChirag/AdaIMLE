@@ -18,6 +18,7 @@ from data import set_up_data
 from helpers.train_helpers import (configure_runtime_performance, load_imle, load_opt, load_sampler_state, save_model, set_up_comet, set_up_hyperparams, update_ema, set_seed)
 from helpers.utils import init_distributed_mode, is_main_process, get_world_size, get_rank, safe_barrier
 from sampler import Sampler
+from helpers.mae_mmd import MAEMMD
 from helpers.autoencoder import decode_latents_to_images
 from visual.interpolate import random_interp
 from visual.utils import (generate_and_save, generate_and_save_smart,
@@ -58,16 +59,25 @@ def print_seed(device):
     cuda_seed = torch.cuda.initial_seed()
     print(f"Device {device} CPU seed = {cpu_seed}, GPU seed = {cuda_seed} \n")
 
-def training_step_imle(H, targets_bchw, latents, labels, imle, sampler, scaler, weights=None):
+def training_step_imle(H, targets_bchw, latents, labels, imle, sampler, scaler, weights=None, mmd=None):
     """One forward/backward. ``weights`` (B,), used with --reverse_imle: per-pair loss weights; the two returned
-    (unweighted) losses are then per-pair vectors instead of batch means."""
+    (unweighted) losses are then per-pair vectors instead of batch means. ``mmd`` = (MAEMMD, noise, labels, real
+    latents), used with --mmd_coef: those samples are generated in the same forward as the pairs (so DDP sees one
+    forward / backward) and add mmd_coef x MMD^2; the third return value is then MAEMMD.loss's stats, else None."""
     loss_fn = sampler.calc_loss
     per_pair = weights is not None
     reduce = (lambda v: (v * weights).mean()) if per_pair else (lambda v: v)
+    mmd_stats = None
 
     # torch.autograd.set_detect_anomaly(True)  # Enable anomaly detection
     with autocast(device_type='cuda', dtype=H.amp_dtype_torch):
-        px_z = imle(latents, labels, train=True)
+        if mmd is not None:
+            n_pairs = latents.shape[0]
+            px_all = imle(torch.cat([latents, mmd[1]]), torch.cat([labels, mmd[2]]), train=True)
+            mmd_out = px_all[-1][n_pairs:]
+            px_z = [p[:n_pairs] for p in px_all]
+        else:
+            px_z = imle(latents, labels, train=True)
         loss = loss_fn(px_z[-1], targets_bchw, per_sample=per_pair)
         loss_measure = loss.detach().clone()
         loss = reduce(loss)
@@ -138,10 +148,14 @@ def training_step_imle(H, targets_bchw, latents, labels, imle, sampler, scaler, 
             mae_loss = mae_loss + sampler.calc_mae_loss(up(px_z_scale.float()), up(targets_scale), per_sample=per_pair)
         loss = loss.float() + H.mae_coef * reduce(mae_loss)
 
+    if mmd is not None:
+        mmd_loss, mmd_stats = mmd[0].loss(mmd_out, mmd[3])
+        loss = loss.float() + H.mmd_coef * mmd_loss
+
     loss = loss / (H.accumulation_steps)
 
     scaler.scale(loss).backward()
-    return loss_measure.detach(), perc_measure.detach()
+    return loss_measure.detach(), perc_measure.detach(), mmd_stats
 
 def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, logprint, experiment=None, autoencoder=None):
     optimizer, scheduler, scaler, best_fid, iterate, starting_epoch = load_opt(H, imle, logprint)
@@ -158,6 +172,11 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
 
     epoch = starting_epoch
     sampler.init_projection(data_train)
+
+    mmd = None
+    if getattr(H, 'mmd_coef', 0.0) > 0.0:   # class-wise MMD regularizer, sharing the paired loss's frozen MAE
+        mae_mod = getattr(sampler.mae_net, '_orig_mod', sampler.mae_net).mae
+        mmd = MAEMMD(H, mae_mod, sampler._dataset_proj_gpu, sampler.class_ranges, device, logprint)
 
     safe_barrier()
     if H.num_classes > 0:
@@ -279,7 +298,10 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             n_pairs = len(pair_targets)
             pair_sums = torch.zeros(2, 3, device=device)  # rows forward / reverse: [latent loss, perceptual loss, pairs]
 
-        for indices in epoch_index_batches(epoch, n_pairs):
+        if mmd is not None:
+            mmd_sum = torch.zeros(3, len(mmd.keys), device=device)
+
+        for step_in_epoch, indices in enumerate(epoch_index_batches(epoch, n_pairs)):
             weights = None
             if pair_targets is None:
                 idx_gpu = indices.to(device, non_blocking=True)
@@ -299,9 +321,12 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
 
             should_sync_grads = ((accum_counter + 1) % H.accumulation_steps == 0)
             grad_sync_context = nullcontext() if should_sync_grads or not hasattr(imle, 'no_sync') else imle.no_sync()
+            mmd_in = (mmd, *mmd.step_inputs(epoch, step_in_epoch)) if mmd is not None else None
             with grad_sync_context:
-                loss, perc_loss = training_step_imle(H, target_bchw, latents, labels,
-                                                     imle, sampler, scaler, weights=weights)
+                loss, perc_loss, mmd_stats = training_step_imle(H, target_bchw, latents, labels,
+                                                                imle, sampler, scaler, weights=weights, mmd=mmd_in)
+            if mmd_stats is not None:
+                mmd_sum.add_(mmd_stats)
 
             if weights is not None:
                 per_pair = torch.stack([loss.float(), perc_loss.float().expand_as(loss), torch.ones_like(loss).float()], dim=1)
@@ -385,6 +410,8 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
         elif H.mae_coef > 0.0:
             metrics['mean_mae'] = mean_perc
         metrics.update(rev_metrics)
+        if mmd is not None:   # collective
+            metrics.update(mmd.epoch_metrics(mmd_sum, epoch_iter_count))
         if sampler.use_rs_imle:
             metrics['rs_reject_pct'] = sampler.rs_reject_pct
 

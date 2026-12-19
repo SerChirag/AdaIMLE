@@ -404,6 +404,14 @@ def add_imle_arguments(parser):
     parser.add_argument('--reverse_imle_worst', type=int, default=150)    # draw them at random from the this-many farthest unmatched samples of the class; 0 = from all unmatched
     parser.add_argument('--reverse_imle_max_per_image', type=int, default=1)  # reverse pairs a single real image may attract per resample (exceeded only if needed to reach reverse_imle_n); 0 = no cap
 
+    # Class-wise MMD regularizer in the latent-MAE feature space (class-conditional, needs --mae_coef > 0; see
+    # helpers/mae_mmd.py). Each step, groups of --mmd_gpus_per_class GPUs each take one class: world_size /
+    # mmd_gpus_per_class classes per step. Their samples ride along in the normal generator forward.
+    parser.add_argument('--mmd_coef', type=float, default=0.0)           # weight of the MMD^2 term; 0 = off
+    parser.add_argument('--mmd_gpus_per_class', type=int, default=4)     # GPUs sharing one class per step
+    parser.add_argument('--mmd_n_gen', type=int, default=128)            # generated samples per class per step (split over those GPUs)
+    parser.add_argument('--mmd_n_real', type=int, default=200)           # real images per class per step (split over those GPUs)
+
     parser.add_argument('--num_classes', type=int, default=0,
                         help='Number of classes for conditional generation. 0 = unconditional.')
     parser.add_argument('--pool_size_per_class', type=int, default=0,
