@@ -422,6 +422,13 @@ def add_imle_arguments(parser):
     # Global MMD features: 'mae' = the MAE's 25 image-level sets; 'latent' = 6 image-level statistics of the SD-VAE
     # latents (channel mean, std, 2x2 / 4x4 patch std, log power in 8 radial frequency bands, norm).
     parser.add_argument('--mmd_global_space', type=str, default='mae', choices=['mae', 'latent'])
+    # Drop the std summaries (std, 2x2 / 4x4 patch std) of the stage-1-2 MAE maps from both MMD terms (85 -> 67
+    # class-wise sets, 25 -> 19 global sets): the sets that ask each image for more fine texture.
+    parser.add_argument('--mmd_drop_fine_std', default=False, type=lambda x: bool(strtobool(x)))
+    # 3x3 conv on the DiT's unpatchified output, identity-initialised (same function at step 0), in its own optimizer
+    # group (fresh Adam state, no weight decay) at --dit_out_conv_lr.
+    parser.add_argument('--dit_out_conv', default=False, type=lambda x: bool(strtobool(x)))
+    parser.add_argument('--dit_out_conv_lr', type=float, default=1e-4)
 
     parser.add_argument('--num_classes', type=int, default=0,
                         help='Number of classes for conditional generation. 0 = unconditional.')

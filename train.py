@@ -436,6 +436,12 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
             metrics.update(gmmd.epoch_metrics(gmmd_sum, epoch_iter_count))
         if sampler.use_rs_imle:
             metrics['rs_reject_pct'] = sampler.rs_reject_pct
+        if getattr(base_model.decoder, 'out_conv', None) is not None:   # --dit_out_conv: distance from the identity init
+            with torch.no_grad():
+                wc = base_model.decoder.out_conv.weight.float().clone()
+                wc[torch.arange(wc.shape[0]), torch.arange(wc.shape[0]), 1, 1] -= 1.0
+                metrics['out_conv_dev'] = wc.norm().item()
+                metrics['out_conv_bias'] = base_model.decoder.out_conv.bias.float().norm().item()
 
         if (epoch > 0 and epoch % H.fid_freq == 0):
             n_fid = min(H.fid_n_samples, train_len * H.fid_factor)

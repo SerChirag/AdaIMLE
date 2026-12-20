@@ -218,6 +218,7 @@ def build_dit(H):
         overrides['depth'] = H.dit_depth
     model = IMLEDiT_models[H.dit_model](input_size=H.latent_spatial_size, in_channels=H.image_channels,
                                         num_classes=H.num_classes or 0, class_emb_init_std=H.class_emb_init_std,
+                                        out_conv=bool(getattr(H, 'dit_out_conv', False)),
                                         **overrides)
     if overrides:
         print(f'[dit] {H.dit_model} with overrides {overrides}')

@@ -194,6 +194,7 @@ class IMLEDiT(nn.Module):
         embedding_init_constant=1.0,
         token_init_constant=1.0,
         class_emb_init_std=1.0,
+        out_conv=False,
     ):
         super().__init__()
         assert Z_DIM % num_cond_tokens == 0, 'z must split evenly into num_cond_tokens'
@@ -240,6 +241,17 @@ class IMLEDiT(nn.Module):
             gt.cap = gate_cap_scale / (j + gate_k0)
             assert gt.cap < 1, f'cap {gt.cap:.2f} >= 1 for branch {j}: raise gate_k0'
         self.initialize_weights()
+        # Optional 3x3 conv on the unpatchified latent (--dit_out_conv), initialised to the identity (centre tap 1 on
+        # its own channel, all else 0, bias 0): the network computes exactly the same function at step 0, and the
+        # conv can then let neighbouring 2x2 patches coordinate their fine detail.
+        self.out_conv = None
+        if out_conv:
+            C = self.out_channels
+            self.out_conv = nn.Conv2d(C, C, kernel_size=3, padding=1, bias=True)
+            with torch.no_grad():
+                self.out_conv.weight.zero_()
+                self.out_conv.weight[torch.arange(C), torch.arange(C), 1, 1] = 1.0
+                self.out_conv.bias.zero_()
 
     def initialize_weights(self):
         hidden_size = self.canvas.shape[-1]
@@ -310,6 +322,8 @@ class IMLEDiT(nn.Module):
         for block in self.blocks:
             x = block(x, rope=rope, w=w)
         x = self.unpatchify(self.final_layer(x, w))                                    # (N, C, H, W)
+        if self.out_conv is not None:
+            x = self.out_conv(x)
         return [x] if train else x
 
 

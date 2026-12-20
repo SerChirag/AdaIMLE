@@ -378,6 +378,16 @@ def restore_params(model, path, local_rank, mpi_size, map_ddp=True, map_cpu=Fals
             else:
                 new_state_dict[k] = state_dict[k]
         state_dict = new_state_dict
+    conv_keys = {k for k in model.state_dict() if k.endswith('out_conv.weight') or k.endswith('out_conv.bias')}
+    if strict and conv_keys and not (conv_keys & set(state_dict)):
+        # A checkpoint from before --dit_out_conv: the identity-initialised conv stays as built. Only those two keys
+        # may be missing; anything else is still an error.
+        res = model.load_state_dict(state_dict, strict=False)
+        if set(res.missing_keys) != conv_keys or res.unexpected_keys:
+            raise RuntimeError(f'restore {path}: missing {res.missing_keys}, unexpected {res.unexpected_keys}')
+        if local_rank == 0:
+            print(f'[dit] {path} has no out_conv: kept the identity init for {sorted(conv_keys)}')
+        return
     model.load_state_dict(state_dict, strict=strict)
 
 
@@ -474,6 +484,15 @@ def load_opt(H, imle, logprint):
         ]
     else:
         params = list(imle.parameters())
+    out_conv = getattr(base_model.decoder, 'out_conv', None)
+    if out_conv is not None:
+        # --dit_out_conv: the conv in its own last group (no weight decay, its own lr); the other parameters keep
+        # their order, so a checkpoint saved without the conv restores into group 0 unchanged.
+        if class_emb_lr_mult != 1.0:
+            raise ValueError('--dit_out_conv is only implemented with --class_emb_lr_mult 1.')
+        conv_ids = {id(p) for p in out_conv.parameters()}
+        params = [{'params': [p for p in imle.parameters() if id(p) not in conv_ids]},
+                  {'params': list(out_conv.parameters()), 'lr': H.dit_out_conv_lr, 'weight_decay': 0.0}]
 
     try:
         optimizer = AdamW(params, **optimizer_kwargs)
@@ -497,8 +516,17 @@ def load_opt(H, imle, logprint):
     if H.restore_optimizer_path:
         if(is_main_process()):
             logprint(f'Restoring optimizer from {H.restore_optimizer_path}')
-        optimizer.load_state_dict(
-            torch.load(H.restore_optimizer_path, map_location='cpu'))
+        opt_sd = torch.load(H.restore_optimizer_path, map_location='cpu')
+        if out_conv is not None and len(opt_sd['param_groups']) == len(optimizer.param_groups) - 1:
+            # Saved before --dit_out_conv: restore every old parameter's Adam state; the conv's group starts fresh.
+            cur = optimizer.state_dict()['param_groups']
+            if len(opt_sd['param_groups'][0]['params']) != len(cur[0]['params']):
+                raise RuntimeError('optimizer restore: parameter count of group 0 does not match the checkpoint.')
+            opt_sd['param_groups'].append(cur[-1])
+            if is_main_process():
+                logprint(f'[dit] optimizer from before --dit_out_conv: fresh Adam state for the conv group '
+                         f'(lr {cur[-1]["lr"]:g}, weight decay 0)')
+        optimizer.load_state_dict(opt_sd)
         # Re-apply lr override after loading state_dict (only needed when emb has custom lr)
         if class_emb_lr_mult not in (0.0, 1.0) and hasattr(base_model.decoder, 'class_embedding'):
             optimizer.param_groups[1]['lr'] = H.lr * class_emb_lr_mult

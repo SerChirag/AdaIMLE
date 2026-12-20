@@ -39,6 +39,14 @@ ACT_KWARGS = dict(patch_mean_size=[2, 4], patch_std_size=[2, 4], use_std=True, u
 SET_FILTERS = {'all': lambda k: True,
                'stage1': lambda k: k.startswith(('conv1', 'layer1')),
                'stage12': lambda k: k.startswith(('conv1', 'layer1', 'layer2'))}
+# --mmd_drop_fine_std: the std summaries (whole-map std and 2x2 / 4x4 patch stds) of the stage-1-2 maps, i.e. the sets
+# that measure the amount of fine texture per image. Dropped from both the class-wise and the global MMD.
+FINE_STD_MAPS = ('conv1', 'layer1', 'layer1_blk2', 'layer2', 'layer2_blk2', 'layer2_blk4')
+FINE_STD_KEYS = frozenset(f'{m}_std{sfx}' for m in FINE_STD_MAPS for sfx in ('', '_2', '_4'))
+
+
+def keep_set(H, k):
+    return not (getattr(H, 'mmd_drop_fine_std', False) and k in FINE_STD_KEYS)
 
 
 @contextmanager
@@ -190,7 +198,9 @@ class MAEMMD:
                 if d.numel() > keep:
                     d = d[torch.randint(d.numel(), (keep,), device=d.device, generator=None)]
                 vals.setdefault(k, []).append(d)
-        keys = [k for k in sorted(vals) if SET_FILTERS[self.sets](k)]
+        if getattr(self.H, 'mmd_drop_fine_std', False) and not FINE_STD_KEYS <= set(vals):
+            raise ValueError(f'--mmd_drop_fine_std: sets not produced by the MAE: {sorted(FINE_STD_KEYS - set(vals))}')
+        keys = [k for k in sorted(vals) if SET_FILTERS[self.sets](k) and keep_set(self.H, k)]
         scales = torch.stack([torch.cat(vals[k]).median() for k in keys]).clamp_min(1e-6)
         shapes = [sums[k].shape for k in keys]
         centres = torch.cat([(sums[k] / count).flatten() for k in keys])
@@ -347,7 +357,7 @@ class MAEGlobalMMD:
             for k, v in out.items():
                 if image_level(k, v):
                     f.setdefault(k, []).append(v[:, 0].float())
-        keys = sorted(f)
+        keys = [k for k in sorted(f) if keep_set(self.H, k)]
         centres, scales = {}, []
         iu = torch.triu_indices(n_cal, n_cal, 1, device=self.device)
         for k in keys:
