@@ -419,6 +419,9 @@ def add_imle_arguments(parser):
     parser.add_argument('--mmd_global_coef', type=float, default=0.0)    # weight of the global MMD^2 term; 0 = off
     parser.add_argument('--mmd_global_n_gen', type=int, default=32)      # generated samples per GPU per step
     parser.add_argument('--mmd_global_n_real', type=int, default=32)     # real images per GPU per step  # MAE feature sets MMD uses: all 85, stage 1 (conv1 + layer1, 32x32), or stages 1-2
+    # Global MMD features: 'mae' = the MAE's 25 image-level sets; 'latent' = 6 image-level statistics of the SD-VAE
+    # latents (channel mean, std, 2x2 / 4x4 patch std, log power in 8 radial frequency bands, norm).
+    parser.add_argument('--mmd_global_space', type=str, default='mae', choices=['mae', 'latent'])
 
     parser.add_argument('--num_classes', type=int, default=0,
                         help='Number of classes for conditional generation. 0 = unconditional.')

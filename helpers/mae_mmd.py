@@ -427,4 +427,49 @@ class MAEGlobalMMD:
                'gmmd_k_real_med': k_real.median().item()}
         if 'norm_x' in self.keys:
             out['gmmd_norm_x'] = per_set[self.keys.index('norm_x')].item()
+        if 'lat_logpow' in self.keys:
+            for k in ('lat_logpow', 'lat_patchstd2', 'lat_norm'):
+                out[f'gmmd_{k}'] = per_set[self.keys.index(k)].item()
         return out
+
+
+# Radial frequency bands (inclusive, in FFT index units) of the latent power spectrum for --mmd_global_space latent.
+LATENT_BANDS = ((1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 13), (14, 16), (17, 23))
+
+
+def _safe_std(x, dim):
+    """Standard deviation with a finite gradient at zero variance."""
+    return (x.var(dim=dim) + 1e-6).sqrt()
+
+
+def latent_image_feats(x):
+    """Image-level statistics of SD-VAE latents x (B, C, S, S), as {name: (B, 1, D)} sets (fp32, differentiable):
+    channel means and stds, the mean 2x2 / 4x4 patch std per channel, log power in 8 radial frequency bands per
+    channel, and the latent norm per element. Used by --mmd_global_space latent in place of the MAE features."""
+    with autocast(device_type='cuda', enabled=False):
+        x = x if x.dtype == torch.float64 else x.float()    # float64 only for reference checks
+        B, C, S, _ = x.shape
+        f = {'lat_mean': x.mean(dim=(2, 3)), 'lat_std': _safe_std(x.flatten(2), 2)}
+        for p in (2, 4):
+            patches = torch.nn.functional.unfold(x, p, stride=p).view(B, C, p * p, -1)
+            f[f'lat_patchstd{p}'] = _safe_std(patches, 2).mean(2)
+        X = torch.fft.fft2(x - x.mean(dim=(2, 3), keepdim=True))
+        P = X.real ** 2 + X.imag ** 2                                               # (B, C, S, S)
+        fy = torch.fft.fftfreq(S, device=x.device) * S
+        rad = torch.sqrt(fy[:, None] ** 2 + fy[None, :] ** 2).round()
+        bands = [P[..., (rad >= lo) & (rad <= hi)].mean(-1) for lo, hi in LATENT_BANDS if (rad >= lo).any()]
+        f['lat_logpow'] = torch.log(torch.stack(bands, -1) + 1e-6).flatten(1)      # (B, C * n_bands)
+        f['lat_norm'] = x.flatten(1).norm(dim=1, keepdim=True) / math.sqrt(C * S * S)
+    return {k: v[:, None] for k, v in f.items()}
+
+
+class LatentGlobalMMD(MAEGlobalMMD):
+    """MAEGlobalMMD on image-level statistics of the SD-VAE latents themselves (latent_image_feats: 6 sets) instead
+    of the MAE's image-level features (--mmd_global_space latent). Same estimator, centring, median-distance scales,
+    RBF sigma = 1 and gradient bookkeeping; no MAE forward for the global samples. Not compiled (FFT)."""
+
+    def __init__(self, H, mae, real_table, class_ranges, device, logprint=None, feat=None, n_cal=512):
+        super().__init__(H, mae, real_table, class_ranges, device, logprint=logprint, feat=latent_image_feats,
+                         n_cal=n_cal)
+        if logprint is not None and self.rank == 0:
+            logprint(f'[gmmd] latent space: sets {self.keys}')

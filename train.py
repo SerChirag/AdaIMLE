@@ -18,7 +18,7 @@ from data import set_up_data
 from helpers.train_helpers import (configure_runtime_performance, load_imle, load_opt, load_sampler_state, save_model, set_up_comet, set_up_hyperparams, update_ema, set_seed)
 from helpers.utils import init_distributed_mode, is_main_process, get_world_size, get_rank, safe_barrier
 from sampler import Sampler
-from helpers.mae_mmd import MAEMMD, MAEGlobalMMD
+from helpers.mae_mmd import MAEMMD, MAEGlobalMMD, LatentGlobalMMD
 from helpers.autoencoder import decode_latents_to_images
 from visual.interpolate import random_interp
 from visual.utils import (generate_and_save, generate_and_save_smart,
@@ -189,7 +189,8 @@ def train_loop_imle(H, data_train, data_valid, preprocess_fn, imle, ema_imle, lo
     gmmd = None
     if getattr(H, 'mmd_global_coef', 0.0) > 0.0:   # global MMD on image-level MAE features (shares the compiled MAE)
         mae_mod = getattr(sampler.mae_net, '_orig_mod', sampler.mae_net).mae
-        gmmd = MAEGlobalMMD(H, mae_mod, sampler._dataset_proj_gpu, sampler.class_ranges, device, logprint,
+        gmmd_cls = LatentGlobalMMD if getattr(H, 'mmd_global_space', 'mae') == 'latent' else MAEGlobalMMD
+        gmmd = gmmd_cls(H, mae_mod, sampler._dataset_proj_gpu, sampler.class_ranges, device, logprint,
                             feat=mmd.feat if mmd is not None else None)
 
     safe_barrier()
